@@ -45,7 +45,11 @@ public class Startup : IMod
 
     public void Suspend() => _mod.Suspend();
     public void Resume() => _mod.Resume();
-    public void Unload() => _mod.Unload();
+    public void Unload()
+    {
+        _configuration?.DisposeEvents();
+        _mod.Unload();
+    }
     public bool CanUnload() => _mod.CanUnload();
     public bool CanSuspend() => _mod.CanSuspend();
     public Action Disposing => () => _mod.Disposing();

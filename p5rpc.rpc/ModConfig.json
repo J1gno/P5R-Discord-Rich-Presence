@@ -30,8 +30,8 @@
     "GitHubRelease": {
       "UserName": "J1gno",
       "RepositoryName": "P5R-Discord-Rich-Presence",
-      "UseReleaseTag": true,
-      "AssetFileName": "Mod.zip"
+      "UseReleaseTag": false,
+      "AssetFileName": "p5rpc_rpc.7z"
     },
     "GameBanana": {
       "ItemType": "Mod",

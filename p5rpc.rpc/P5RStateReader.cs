@@ -36,7 +36,7 @@ public enum P5RWeather
     FluSeason = 9
 }
 
-// P5R Steam runtime sequence IDs (p5rpc.lib's enum is shifted by +1 around Field/Battle: 4 is Field, 5 is Battle).
+// P5R Steam runtime sequence IDs (shifted by +1 relative to p5rpc.lib's enum: 4=Field, 5=Battle, 7=Event, 14=DungeonResult).
 public enum P5RSequenceType
 {
     None = -1,
@@ -46,14 +46,15 @@ public enum P5RSequenceType
     Boot = 3,
     Field = 4,
     Battle = 5,
-    Event = 6,
-    EventViewer = 7,
-    Movie = 8,
-    MovieViewer = 9,
-    InitRead = 10,
-    Calendar = 11,
-    CalendarReset = 12,
-    DungeonResult = 13
+    FieldViewer = 6,
+    Event = 7,
+    EventViewer = 8,
+    Movie = 9,
+    MovieViewer = 10,
+    InitRead = 11,
+    Calendar = 12,
+    CalendarReset = 13,
+    DungeonResult = 14
 }
 
 public enum P5RActivityKind
@@ -172,6 +173,8 @@ public sealed class P5RStateReader : IDisposable
     private readonly IP5RLib? _p5rLib;
     private readonly ILogger _logger;
     private readonly Func<bool> _isDebugEnabled;
+    private readonly Func<bool> _shouldReadLevel;
+    private readonly Func<bool> _shouldReadYen;
     private readonly nint _baseAddress;
     private readonly nint _processHandle;
 
@@ -182,18 +185,34 @@ public sealed class P5RStateReader : IDisposable
     private nint _battleStateAddr;
 
     private P5RGameState _lastStableState = P5RGameState.MainMenuDefault;
+    private LastFieldContext _lastFieldContext = LastFieldContext.None;
+    private bool _hasEnteredGame;
     private bool _disposed;
+
+    internal enum LastFieldContext
+    {
+        None,
+        Overworld,
+        Leblanc,
+        Palace,
+        Mementos,
+        VelvetRoom
+    }
 
     public P5RStateReader(
         IP5RLib? p5rLib,
         IStartupScanner? startupScanner,
         ISharedScans? sharedScans,
         ILogger logger,
-        Func<bool> isDebugEnabled)
+        Func<bool> isDebugEnabled,
+        Func<bool>? shouldReadLevel = null,
+        Func<bool>? shouldReadYen = null)
     {
         _p5rLib = p5rLib;
         _logger = logger;
         _isDebugEnabled = isDebugEnabled;
+        _shouldReadLevel = shouldReadLevel ?? (() => true);
+        _shouldReadYen = shouldReadYen ?? (() => false);
 
         using var process = Process.GetCurrentProcess();
         _baseAddress = process.MainModule?.BaseAddress ?? 0;
@@ -311,39 +330,52 @@ public sealed class P5RStateReader : IDisposable
 
         try
         {
-            var (sequence, eventMajor, eventMinor) = ReadSequenceState();
-            if (sequence is P5RSequenceType.None or P5RSequenceType.Title or P5RSequenceType.TitleRapid or P5RSequenceType.Boot)
+            var (rawSeq, sequence, eventMajor, eventMinor) = ReadSequenceState();
+
+            // Explicit title/boot sequences reset back to the Title Screen.
+            if (sequence is P5RSequenceType.Title or P5RSequenceType.TitleRapid or P5RSequenceType.Boot)
             {
+                _hasEnteredGame = false;
+                _lastFieldContext = LastFieldContext.None;
                 _lastStableState = P5RGameState.MainMenuDefault with { Sequence = sequence };
                 return _lastStableState;
             }
 
-            // Never invoke native FlowCaller functions during load, init, calendar, or movie transitions
-            // because save/field globals may be uninitialized and can crash P5R.exe.
-            if (sequence is P5RSequenceType.Load or P5RSequenceType.InitRead or P5RSequenceType.Calendar or P5RSequenceType.CalendarReset)
+            // Unmapped/transient sequence IDs must not flash Title Screen mid-game.
+            if (sequence == P5RSequenceType.None)
             {
+                LogDebug($"Transient/unmapped sequence rawSeq={rawSeq}; preserving last state.");
+                return _hasEnteredGame
+                    ? _lastStableState with { IsLoading = true }
+                    : P5RGameState.MainMenuDefault;
+            }
+
+            // Never invoke native FlowCaller functions during load, init, calendar, or dungeon-result transitions
+            // because save/field globals may be uninitialized and can crash P5R.exe.
+            if (sequence is P5RSequenceType.Load or P5RSequenceType.InitRead or P5RSequenceType.Calendar or P5RSequenceType.CalendarReset or P5RSequenceType.DungeonResult)
+            {
+                if (!_hasEnteredGame)
+                    return P5RGameState.MainMenuDefault with { Sequence = sequence, IsLoading = true };
+
                 return _lastStableState with
                 {
                     Sequence = sequence,
-                    IsLoading = true
+                    Activity = P5RActivityKind.Loading,
+                    IsLoading = true,
+                    IsInBattle = false,
+                    LocationName = ResolveTransitionLabel(sequence, _lastFieldContext)
                 };
             }
 
             if (sequence is P5RSequenceType.Movie or P5RSequenceType.MovieViewer)
             {
-                _lastStableState = new P5RGameState
-                {
-                    IsReady = true,
-                    Sequence = sequence,
-                    Activity = P5RActivityKind.Event,
-                    LocationName = "Watching Cutscene",
-                    LargeImageKey = "p5r_logo"
-                };
-                return _lastStableState;
+                return _hasEnteredGame
+                    ? _lastStableState with { Sequence = sequence, Activity = P5RActivityKind.Event, IsInBattle = false, LocationName = "Watching an Anime Cutscene" }
+                    : P5RGameState.MainMenuDefault with { Sequence = sequence };
             }
 
             bool canCallFlow = _p5rLib == null || _p5rLib.FlowCaller.Ready();
-            bool canReadPlayerStats = canCallFlow && sequence is P5RSequenceType.Field or P5RSequenceType.Battle or P5RSequenceType.DungeonResult;
+            bool canReadPlayerStats = canCallFlow && sequence is P5RSequenceType.Field or P5RSequenceType.Battle;
 
             var (month, day, date, dayOfWeek, timeOfDay, weather, isThirdSemester) = canCallFlow
                 ? ReadCalendarAndWeather()
@@ -353,22 +385,73 @@ public sealed class P5RStateReader : IDisposable
                 ? ReadFieldState()
                 : ((short)0, (short)0, false, 0);
 
-            if (_p5rLib != null && fieldMajor < 0 && fieldMinor < 0)
-            {
-                _lastStableState = P5RGameState.MainMenuDefault with { Sequence = sequence };
-                return _lastStableState;
-            }
-
             var (level, yen) = canReadPlayerStats
                 ? ReadPlayerData()
-                : (0, 0);
+                : (_lastStableState.PlayerLevel, _lastStableState.Yen);
 
             var isStoryBoss = ReadIsStoryBoss(sequence);
 
-            LogDebug($"Raw state -> seq={(int)sequence}({sequence}), field={fieldMajor}_{fieldMinor}, date={month}/{day}, time={timeOfDay}, weather={weather}, lv={level}, safe={isSafeRoomFlag}, floor={mementosFloor}");
+            LogDebug($"Raw state -> seq={rawSeq}({sequence}), field={fieldMajor}_{fieldMinor}, date={month}/{day}, time={timeOfDay}, weather={weather}, lv={level}, yen={yen}, safe={isSafeRoomFlag}, floor={mementosFloor}");
+
+            // P5R sets field = -1_-1 BOTH on the Title Screen and during Events/cutscenes/day transitions.
+            // Only treat -1_-1 as Title Screen when no save is loaded (before entering gameplay and month == 0).
+            if (_p5rLib != null && fieldMajor < 0 && fieldMinor < 0)
+            {
+                if (!_hasEnteredGame && month == 0)
+                {
+                    _lastStableState = P5RGameState.MainMenuDefault with { Sequence = sequence };
+                    return _lastStableState;
+                }
+
+                var effectiveTime = timeOfDay != P5RTimeOfDay.Unknown ? timeOfDay : _lastStableState.TimeOfDay;
+                var effectiveDow = dayOfWeek ?? _lastStableState.DayOfWeek;
+                var eventLabel = ResolveEventLabel(effectiveTime, effectiveDow, _lastFieldContext);
+
+                var eventState = new P5RGameState
+                {
+                    IsReady = true,
+                    IsLoading = false,
+                    Sequence = sequence,
+                    Activity = P5RActivityKind.Event,
+                    Month = month > 0 ? month : _lastStableState.Month,
+                    Day = day > 0 ? day : _lastStableState.Day,
+                    Date = date ?? _lastStableState.Date,
+                    DayOfWeek = effectiveDow,
+                    TimeOfDay = effectiveTime,
+                    IsThirdSemester = month > 0 ? isThirdSemester : _lastStableState.IsThirdSemester,
+                    Weather = weather != P5RWeather.Unknown ? weather : _lastStableState.Weather,
+                    FieldMajor = fieldMajor,
+                    FieldMinor = fieldMinor,
+                    LocationName = eventLabel,
+                    EventMajor = eventMajor,
+                    EventMinor = eventMinor,
+                    IsSpoilerArea = month > 0 ? isThirdSemester : _lastStableState.IsThirdSemester,
+                    LargeImageKey = "p5r_logo",
+                    PlayerLevel = level,
+                    Yen = yen
+                };
+                _lastStableState = eventState;
+                return eventState;
+            }
+
+            if (fieldMajor > 0 || month > 0)
+                _hasEnteredGame = true;
 
             var fieldInfo = ResolveFieldInfo(
-                fieldMajor, fieldMinor, sequence, isSafeRoomFlag, mementosFloor, isStoryBoss, isThirdSemester);
+                fieldMajor, fieldMinor, sequence, isSafeRoomFlag, mementosFloor, isStoryBoss, isThirdSemester, _lastFieldContext, timeOfDay, dayOfWeek);
+
+            if (fieldMajor > 0)
+            {
+                _lastFieldContext = fieldInfo.Activity == P5RActivityKind.VelvetRoom
+                    ? LastFieldContext.VelvetRoom
+                    : fieldInfo.IsInPalace
+                        ? LastFieldContext.Palace
+                        : fieldInfo.IsInMementos
+                            ? LastFieldContext.Mementos
+                            : (fieldMajor == 3 && fieldMinor is 2 or 3 or 102)
+                                ? LastFieldContext.Leblanc
+                                : LastFieldContext.Overworld;
+            }
 
             var snapshot = new P5RGameState
             {
@@ -413,30 +496,33 @@ public sealed class P5RStateReader : IDisposable
         }
     }
 
-    private (P5RSequenceType Sequence, int EventMajor, int EventMinor) ReadSequenceState()
+    private (int RawSeq, P5RSequenceType Sequence, int EventMajor, int EventMinor) ReadSequenceState()
     {
         if (_p5rLib != null)
         {
+            if (!_p5rLib.FlowCaller.Ready())
+                return (-1, P5RSequenceType.None, 0, 0);
+
             var seqInfo = _p5rLib.Sequencer.GetSequenceInfo();
             int rawSeqLib = (int)seqInfo.CurrentSequence;
             var seqLib = Enum.IsDefined(typeof(P5RSequenceType), rawSeqLib)
                 ? (P5RSequenceType)rawSeqLib
                 : P5RSequenceType.None;
-            return (seqLib, seqInfo.EventInfo?.Major ?? 0, seqInfo.EventInfo?.Minor ?? 0);
+            return (rawSeqLib, seqLib, seqInfo.EventInfo?.Major ?? 0, seqInfo.EventInfo?.Minor ?? 0);
         }
 
         if (_sequenceStructPtrAddr == 0)
-            return (P5RSequenceType.None, 0, 0);
+            return (-1, P5RSequenceType.None, 0, 0);
 
         if (!TryRead<nint>(_sequenceStructPtrAddr, out var seqStructPtr) || !IsValidPointer(seqStructPtr))
-            return (P5RSequenceType.None, 0, 0);
+            return (-1, P5RSequenceType.None, 0, 0);
 
         if (!TryRead<nint>(seqStructPtr + Signatures.SequenceStructToInfoPtrOffset, out var seqInfoPtr) ||
             !IsValidPointer(seqInfoPtr))
-            return (P5RSequenceType.None, 0, 0);
+            return (-1, P5RSequenceType.None, 0, 0);
 
         if (!TryRead<int>(seqInfoPtr + Signatures.SequenceInfoCurrentOffset, out var rawSeq))
-            return (P5RSequenceType.None, 0, 0);
+            return (-1, P5RSequenceType.None, 0, 0);
 
         var sequence = Enum.IsDefined(typeof(P5RSequenceType), rawSeq)
             ? (P5RSequenceType)rawSeq
@@ -452,7 +538,7 @@ public sealed class P5RStateReader : IDisposable
             TryRead<int>(eventPtr + sizeof(int), out eventMinor);
         }
 
-        return (sequence, eventMajor, eventMinor);
+        return (rawSeq, sequence, eventMajor, eventMinor);
     }
 
     private (int Month, int Day, DateOnly? Date, DayOfWeek? DayOfWeek, P5RTimeOfDay TimeOfDay, P5RWeather Weather, bool IsThirdSemester)
@@ -518,7 +604,8 @@ public sealed class P5RStateReader : IDisposable
         {
             major = (short)SafeFlowCall(() => _p5rLib.FlowCaller.FLD_GET_MAJOR(), -1);
             minor = (short)SafeFlowCall(() => _p5rLib.FlowCaller.FLD_GET_MINOR(), -1);
-            if (major >= 0)
+            // Only query dungeon-specific Flowscript helpers when inside a Palace or Mementos block.
+            if (major >= 150)
             {
                 safeRoomFlag = (byte)(SafeFlowCall(() => _p5rLib.FlowCaller.FLD_CHECK_SAFE_ROOM(), 0) != 0 ? 1 : 0);
                 if (major is >= 190 and <= 199)
@@ -550,9 +637,12 @@ public sealed class P5RStateReader : IDisposable
 
         if (_p5rLib != null)
         {
-            // Party member ID 1 is Joker; ADD_PC_MONEY(0) returns current Yen without modifying it.
-            rawLevel = SafeFlowCall(() => _p5rLib.FlowCaller.GET_PC_LEVEL(1), 0);
-            rawYen = SafeFlowCall(() => _p5rLib.FlowCaller.ADD_PC_MONEY(0), 0);
+            // Party member ID 1 is Joker; ADD_PC_MONEY(0) reads Yen without mutating it.
+            // Gate both calls by config to minimize FlowCaller queue traffic on p5rpc.lib's MainLoop.
+            if (_shouldReadLevel())
+                rawLevel = SafeFlowCall(() => _p5rLib.FlowCaller.GET_PC_LEVEL(1), 0);
+            if (_shouldReadYen())
+                rawYen = SafeFlowCall(() => _p5rLib.FlowCaller.ADD_PC_MONEY(0), 0);
         }
         else if (_playerDataAddr != 0)
         {
@@ -601,6 +691,37 @@ public sealed class P5RStateReader : IDisposable
         bool IsSpoiler,
         string LargeImageKey);
 
+    internal static string ResolveTransitionLabel(P5RSequenceType sequence, LastFieldContext lastContext) => sequence switch
+    {
+        P5RSequenceType.DungeonResult => "Reviewing Infiltration Log",
+        P5RSequenceType.Calendar or P5RSequenceType.CalendarReset => "Turning the Calendar",
+        P5RSequenceType.Load or P5RSequenceType.InitRead => lastContext switch
+        {
+            LastFieldContext.Overworld or LastFieldContext.Leblanc => "Riding the Subway",
+            LastFieldContext.Palace or LastFieldContext.Mementos => "Navigating the Metaverse",
+            _ => "Take Your Time..."
+        },
+        _ => "Take Your Time..."
+    };
+
+    internal static string ResolveEventLabel(P5RTimeOfDay timeOfDay, DayOfWeek? dayOfWeek, LastFieldContext lastContext)
+    {
+        if (lastContext is LastFieldContext.Palace or LastFieldContext.Mementos)
+            return "Leaving the Metaverse";
+
+        if (lastContext == LastFieldContext.VelvetRoom)
+            return "Consulting the Velvet Room";
+
+        return timeOfDay switch
+        {
+            P5RTimeOfDay.EarlyMorning => "Commuting on the Train",
+            P5RTimeOfDay.Morning => dayOfWeek == DayOfWeek.Sunday ? "Morning Conversation" : "Attending Class",
+            P5RTimeOfDay.Lunchtime => "On Lunch Break",
+            P5RTimeOfDay.LateNight => "Late-Night Group Chat",
+            _ => lastContext == LastFieldContext.Leblanc ? "Catching Up at Leblanc" : "In a Story Scene"
+        };
+    }
+
     /// <summary>
     /// Maps P5R f{Major}_{Minor} field IDs to human-readable locations, Palace/Mementos info, and spoiler flags.
     /// </summary>
@@ -611,7 +732,10 @@ public sealed class P5RStateReader : IDisposable
         bool isSafeRoomFlag,
         int mementosFloor,
         bool isStoryBoss,
-        bool isThirdSemester)
+        bool isThirdSemester,
+        LastFieldContext lastContext = LastFieldContext.None,
+        P5RTimeOfDay timeOfDay = P5RTimeOfDay.Unknown,
+        DayOfWeek? dayOfWeek = null)
     {
         // Velvet Room: f010_003 (standard) and f010_130 (endgame).
         if (major == 10 && minor is 3 or 130)
@@ -628,10 +752,10 @@ public sealed class P5RStateReader : IDisposable
                 LargeImageKey: "velvet_room");
         }
 
-        // Palace dungeons: f151-f160 major blocks.
+        // Palace dungeons: f151-f162 major blocks; Palace Safe Rooms use minor IDs 51-59.
         if (TryGetPalaceInfo(major, out var palaceName, out var palaceImageKey, out var palaceIsSpoiler))
         {
-            bool isSafeRoom = isSafeRoomFlag || minor is >= 90 and <= 99;
+            bool isSafeRoom = isSafeRoomFlag || minor is >= 51 and <= 59;
             var activity = sequence == P5RSequenceType.Battle
                 ? P5RActivityKind.Battle
                 : isSafeRoom ? P5RActivityKind.SafeRoom : P5RActivityKind.Palace;
@@ -660,9 +784,13 @@ public sealed class P5RStateReader : IDisposable
                 ? $"Area {mementosFloor}"
                 : (isSafeRoomFlag ? "Rest Area" : "Exploring");
 
+            string locationName = string.Equals(pathName, "Mementos", StringComparison.OrdinalIgnoreCase)
+                ? "Mementos"
+                : $"Mementos: {pathName}";
+
             return new ResolvedFieldInfo(
                 activity,
-                $"Mementos: {pathName}",
+                locationName,
                 pathName,
                 floorName,
                 IsInPalace: false,
@@ -688,7 +816,9 @@ public sealed class P5RStateReader : IDisposable
         {
             return new ResolvedFieldInfo(
                 P5RActivityKind.Event,
-                "Story Event",
+                sequence == P5RSequenceType.Movie
+                    ? "Watching an Anime Cutscene"
+                    : ResolveEventLabel(timeOfDay, dayOfWeek, lastContext),
                 string.Empty,
                 string.Empty,
                 IsInPalace: false,
@@ -709,6 +839,9 @@ public sealed class P5RStateReader : IDisposable
             LargeImageKey: overworldKey);
     }
 
+    // Verified against P5R dataR.cpk/Field (Amicitia):
+    // 151-152 Kamoshida, 153 Madarame, 154 Kaneshiro, 155 Futaba, 156 Okumura,
+    // 157 Niijima, 158-159 Shido, 160 Qliphoth World, 161 Depths of Mementos, 162 Maruki.
     private static bool TryGetPalaceInfo(short major, out string name, out string imageKey, out bool isSpoiler)
     {
         switch (major)
@@ -745,17 +878,21 @@ public sealed class P5RStateReader : IDisposable
                 isSpoiler = true;
                 return true;
             case 158:
+            case 159:
                 name = "Shido's Cruiser";
                 imageKey = "palace_shido";
                 isSpoiler = true;
                 return true;
-            case 159:
+            case 160:
+                name = "Qliphoth World";
+                imageKey = "palace_depths";
+                isSpoiler = true;
+                return true;
+            case 161:
                 name = "Depths of Mementos";
                 imageKey = "palace_depths";
                 isSpoiler = true;
                 return true;
-            case 160:
-            case 161:
             case 162:
                 name = "Maruki's Laboratory";
                 imageKey = "palace_maruki";
@@ -783,19 +920,49 @@ public sealed class P5RStateReader : IDisposable
         _ => ("Mementos", false)
     };
 
+    // Verified against P5R dataR.cpk/Field (Amicitia):
+    // 1 Shibuya, 2 Shujin Academy, 3 Leblanc/Yongen, 5 Kichijoji, 6 Shinjuku,
+    // 7 Akihabara, 9 Yongen-Jaya Backstreets, 10 Shops/Velvet Room, 11 Aoyama-Itchome.
     private static (string Name, string ImageKey) GetOverworldLocation(short major, short minor) => (major, minor) switch
     {
+        (1, 1) => ("Shibuya - Station Square", "shibuya"),
+        (1, 2) => ("Shibuya - Underground Walkway", "shibuya"),
+        (1, 3) => ("Shibuya - Central Street", "shibuya"),
+        (1, 4) => ("Shibuya - Underground Mall", "shibuya"),
+        (1, _) => ("Shibuya", "shibuya"),
+
+        (2, 1) => ("Shujin Academy - School Gate", "shujin"),
+        (2, 2) => ("Shujin Academy - Classroom Building", "shujin"),
+        (2, 3) => ("Shujin Academy - Practice Building", "shujin"),
+        (2, 4) => ("Shujin Academy - Courtyard", "shujin"),
+        (2, 5) => ("Shujin Academy - Rooftop", "shujin"),
+        (2, 6) => ("Shujin Academy - Class 2-D", "shujin"),
+        (2, 8) => ("Shujin Academy - Library", "shujin"),
+        (2, _) => ("Shujin Academy", "shujin"),
+
         (3, 2) or (3, 102) => ("Cafe Leblanc", "leblanc"),
         (3, 3) => ("Leblanc Attic", "leblanc"),
+        (3, 10) => ("Triple 7 Convenience Store", "shibuya"),
         (3, _) => ("Yongen-Jaya", "yongen_jaya"),
-        (2, _) => ("Shujin Academy", "shujin"),
-        (1, _) => ("Shibuya", "shibuya"),
-        (4, _) => ("Aoyama-Itchome", "tokyo"),
-        (5, _) => ("Shinjuku", "shinjuku"),
-        (6, _) => ("Akihabara", "akihabara"),
-        (7, _) => ("Kichijoji", "kichijoji"),
+
+        (5, 2) => ("Kichijoji - Penguin Sniper", "kichijoji"),
+        (5, 3) => ("Kichijoji - Jazz Jin", "kichijoji"),
+        (5, 4) => ("Kichijoji - Temple", "kichijoji"),
+        (5, _) => ("Kichijoji", "kichijoji"),
+
+        (6, _) => ("Shinjuku", "shinjuku"),
+        (7, _) => ("Akihabara", "akihabara"),
+
+        (9, 3) => ("Yongen-Jaya - Batting Cages", "yongen_jaya"),
+        (9, 4) => ("Yongen-Jaya - Bathhouse", "yongen_jaya"),
+        (9, 5) => ("Yongen-Jaya - Theater", "yongen_jaya"),
+        (9, _) => ("Yongen-Jaya", "yongen_jaya"),
+
         (10, 1) => ("Takemi Medical Clinic", "yongen_jaya"),
         (10, 2) => ("Untouchable Airsoft Shop", "shibuya"),
+
+        (11, _) => ("Aoyama-Itchome", "tokyo"),
+
         (0, 0) => ("Tokyo", "p5r_logo"),
         _ => ("Tokyo", "tokyo")
     };

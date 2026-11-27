@@ -3,241 +3,171 @@ using System.ComponentModel;
 
 namespace p5rpc.rpc.Configuration;
 
+public enum PresenceDisplayStyle
+{
+    Standard,
+    Detailed,
+    Minimal,
+    Custom
+}
+
+public enum DateDisplayStyle
+{
+    MonthDayWithWeekday,
+    DayMonthWithWeekday,
+    MonthNameWithWeekday,
+    MonthDayOnly
+}
+
 public class Config : Configurable<Config>
 {
-    private const string CatGeneral = "1. General / Connection";
-    private const string CatPrivacy = "2. Privacy & Spoiler Protection";
-    private const string CatFormatting = "3. Custom Text Formatting";
-    private const string CatVisuals = "4. Visuals & Icons";
+    private const string CatSimple = "1. Simple Settings";
+    private const string CatVisibility = "2. What to Show on Discord";
+    private const string CatAdvanced = "3. Advanced (Optional)";
 
-    [Category(CatGeneral)]
+    [Category(CatSimple)]
     [DisplayName("Enable Discord Rich Presence")]
-    [Description("Master switch to enable or disable Discord Rich Presence updates in-game.")]
+    [Description("Turn Discord Rich Presence on or off while playing Persona 5 Royal. Changes apply immediately in-game.")]
     [DefaultValue(true)]
     public bool EnableRpc { get; set; } = true;
 
-    [Category(CatGeneral)]
-    [DisplayName("Discord Application ID")]
-    [Description("Dedicated P5R Discord Application ID from the Discord Developer Portal. Replace with your own App ID to use custom art assets.")]
-    [DefaultValue("1575721357902086244")]
-    public string DiscordApplicationId { get; set; } = "1575721357902086244";
+    [Category(CatSimple)]
+    [DisplayName("Display Style")]
+    [Description("Standard: Location + Date/Time/Weather (Level in Palaces & Battles). Detailed: Always shows Joker's Level. Minimal: Location & Date/Time only. Custom: Uses the custom format templates in Advanced.")]
+    [DefaultValue(PresenceDisplayStyle.Standard)]
+    public PresenceDisplayStyle DisplayStyle { get; set; } = PresenceDisplayStyle.Standard;
 
-    [Category(CatGeneral)]
-    [DisplayName("Polling Interval (ms)")]
-    [Description("How frequently game memory is polled and checked for presence updates (milliseconds). Clamped to 1000-60000 ms.")]
-    [DefaultValue(5000)]
-    public int PollingIntervalMs { get; set; } = 5000;
+    [Category(CatSimple)]
+    [DisplayName("Date Format Style")]
+    [Description("Pick how dates look on Discord: MonthDayWithWeekday (06/23 (Thu)), DayMonthWithWeekday (23/06 (Thu)), MonthNameWithWeekday (Jun 23 (Thu)), or MonthDayOnly (06/23).")]
+    [DefaultValue(DateDisplayStyle.MonthDayWithWeekday)]
+    public DateDisplayStyle DateStyle { get; set; } = DateDisplayStyle.MonthDayWithWeekday;
 
-    [Category(CatGeneral)]
-    [DisplayName("Show Elapsed Playtime")]
-    [Description("Displays how long your current Persona 5 Royal play session has been running.")]
-    [DefaultValue(true)]
-    public bool ShowElapsedTimestamp { get; set; } = true;
-
-    [Category(CatGeneral)]
-    [DisplayName("Show Battle Elapsed Time")]
-    [Description("When in battle, resets the elapsed timestamp to show how long the current battle has lasted.")]
-    [DefaultValue(true)]
-    public bool ShowBattleElapsedTimestamp { get; set; } = true;
-
-    [Category(CatGeneral)]
-    [DisplayName("Reconnect Retry Delay (Seconds)")]
-    [Description("Seconds to wait before attempting to reconnect if Discord is not running or IPC disconnects.")]
-    [DefaultValue(30)]
-    public int ReconnectRetryDelaySeconds { get; set; } = 30;
-
-    [Category(CatGeneral)]
-    [DisplayName("Debug Logging")]
-    [Description("Writes verbose state, scan, and Discord IPC diagnostics to the Reloaded-II console.")]
-    [DefaultValue(false)]
-    public bool DebugLogging { get; set; } = false;
-
-    [Category(CatPrivacy)]
-    [DisplayName("Hide Spoilers")]
-    [Description("Replaces late-game Palace names, 3rd Semester content/dates, Path of Da'at, and story bosses with spoiler-free generic text and icons.")]
+    [Category(CatSimple)]
+    [DisplayName("Hide Story Spoilers")]
+    [Description("Replaces late-game Palace names, 3rd Semester dates/areas, Path of Da'at, and story bosses with spoiler-free text so you don't spoil friends.")]
     [DefaultValue(true)]
     public bool HideSpoilers { get; set; } = true;
 
-    [Category(CatPrivacy)]
-    [DisplayName("Show Current Date & Time")]
-    [Description("Displays the in-game calendar date, day of week, and time of day.")]
+    [Category(CatSimple)]
+    [DisplayName("Show Playtime Timer")]
+    [Description("Displays how long you have been playing Persona 5 Royal on your Discord profile.")]
     [DefaultValue(true)]
-    public bool ShowDateAndTime { get; set; } = true;
+    public bool ShowElapsedTimestamp { get; set; } = true;
 
-    [Category(CatPrivacy)]
-    [DisplayName("Show Weather")]
-    [Description("Displays the current in-game weather condition (e.g., Clear, Rain, Pollen Warning, Heat Wave).")]
-    [DefaultValue(true)]
-    public bool ShowWeather { get; set; } = true;
+    [Category(CatSimple)]
+    [DisplayName("Reset Timer During Battles")]
+    [Description("When in a battle, shows how long the current fight has lasted instead of total session playtime.")]
+    [DefaultValue(false)]
+    public bool ShowBattleElapsedTimestamp { get; set; } = false;
 
-    [Category(CatPrivacy)]
-    [DisplayName("Show Overworld Location")]
-    [Description("Displays specific real-world Tokyo locations (e.g., Cafe Leblanc, Shibuya, Shujin Academy).")]
+    [Category(CatVisibility)]
+    [DisplayName("Show Tokyo Locations")]
+    [Description("Shows exact real-world places like Cafe Leblanc, Shibuya, or Kichijoji. When off, shows 'Exploring Tokyo'.")]
     [DefaultValue(true)]
     public bool ShowOverworldLocation { get; set; } = true;
 
-    [Category(CatPrivacy)]
-    [DisplayName("Show Palace / Mementos Floor")]
-    [Description("Displays the active Palace area, Safe Room, or Mementos path and floor number.")]
+    [Category(CatVisibility)]
+    [DisplayName("Show Palace & Mementos Details")]
+    [Description("Shows which Palace, Safe Room, or Mementos path/floor you are in. When off, shows 'Infiltrating a Palace' or 'Exploring Mementos'.")]
     [DefaultValue(true)]
     public bool ShowPalaceAndMementosFloor { get; set; } = true;
 
-    [Category(CatPrivacy)]
+    [Category(CatVisibility)]
+    [DisplayName("Show In-Game Date & Time")]
+    [Description("Shows the calendar date and time of day (e.g., After School, Evening).")]
+    [DefaultValue(true)]
+    public bool ShowDateAndTime { get; set; } = true;
+
+    [Category(CatVisibility)]
+    [DisplayName("Show In-Game Weather")]
+    [Description("Shows the current Tokyo weather (e.g., Clear, Rain, Cloudy, Pollen Warning).")]
+    [DefaultValue(true)]
+    public bool ShowWeather { get; set; } = true;
+
+    [Category(CatVisibility)]
     [DisplayName("Show Battle Status")]
-    [Description("Switches Rich Presence into battle formatting while actively fighting enemies.")]
+    [Description("Switches your Discord status to 'In Battle' while fighting Shadows.")]
     [DefaultValue(true)]
     public bool ShowBattleStatus { get; set; } = true;
 
-    [Category(CatPrivacy)]
-    [DisplayName("Show Player Level")]
-    [Description("Displays Joker's current level when referenced by format tokens.")]
+    [Category(CatVisibility)]
+    [DisplayName("Show Joker's Level")]
+    [Description("Shows Joker's current level (e.g., Lv. 81). Appears in Palaces/Battles in Standard mode, or everywhere in Detailed mode.")]
     [DefaultValue(true)]
     public bool ShowPlayerLevel { get; set; } = true;
 
-    [Category(CatPrivacy)]
-    [DisplayName("Show Yen")]
-    [Description("Displays current Yen when referenced by the {Yen} format token.")]
+    [Category(CatVisibility)]
+    [DisplayName("Show Current Yen")]
+    [Description("Shows your current Yen balance (e.g., ¥8,466) on the bottom line.")]
     [DefaultValue(false)]
     public bool ShowYen { get; set; } = false;
 
-    [Category(CatFormatting)]
-    [DisplayName("Date Format")]
-    [Description("Standard .NET date format string used for {Date}. Examples: 'MM/dd (ddd)', 'dd/MM', 'MMM d'.")]
-    [DefaultValue("MM/dd (ddd)")]
-    public string DateFormat { get; set; } = "MM/dd (ddd)";
-
-    [Category(CatFormatting)]
-    [DisplayName("Details Format (Top Line)")]
-    [Description("Top line template for overworld/general states. Tokens: {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Location}, {Palace}, {Floor}, {Level}, {Yen}, {Activity}.")]
-    [DefaultValue("{Location}")]
-    public string DetailsFormat { get; set; } = "{Location}";
-
-    [Category(CatFormatting)]
-    [DisplayName("State Format (Bottom Line)")]
-    [Description("Bottom line template for overworld/general states. Tokens: {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Location}, {Palace}, {Floor}, {Level}, {Yen}, {Activity}.")]
-    [DefaultValue("{Date} - {TimeOfDay} | {Weather}")]
-    public string StateFormat { get; set; } = "{Date} - {TimeOfDay} | {Weather}";
-
-    [Category(CatFormatting)]
-    [DisplayName("Palace / Mementos Details Format")]
-    [Description("Top line template when exploring a Palace or Mementos. Leave empty to reuse Details Format.")]
-    [DefaultValue("{Palace} - {Floor}")]
-    public string PalaceDetailsFormat { get; set; } = "{Palace} - {Floor}";
-
-    [Category(CatFormatting)]
-    [DisplayName("Battle Details Format")]
-    [Description("Top line template while in active battle (when Show Battle Status is enabled).")]
-    [DefaultValue("In Battle - {Location}")]
-    public string BattleDetailsFormat { get; set; } = "In Battle - {Location}";
-
-    [Category(CatFormatting)]
-    [DisplayName("Battle State Format")]
-    [Description("Bottom line template while in active battle (when Show Battle Status is enabled).")]
-    [DefaultValue("Lv. {Level} | {Floor}")]
-    public string BattleStateFormat { get; set; } = "Lv. {Level} | {Floor}";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden Overworld Fallback")]
-    [Description("Fallback text used for {Location} when Show Overworld Location is disabled.")]
-    [DefaultValue("Exploring Tokyo")]
-    public string HiddenLocationFallback { get; set; } = "Exploring Tokyo";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden / Spoiler Palace Fallback")]
-    [Description("Fallback text used for {Palace} / {Location} when Palace info is hidden or Hide Spoilers is active.")]
-    [DefaultValue("Infiltrating a Palace")]
-    public string HiddenPalaceFallback { get; set; } = "Infiltrating a Palace";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden / Spoiler Mementos Fallback")]
-    [Description("Fallback text used when Mementos path/floor is hidden or in a spoiler area.")]
-    [DefaultValue("Exploring Mementos")]
-    public string HiddenMementosFallback { get; set; } = "Exploring Mementos";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden / Spoiler Battle Fallback")]
-    [Description("Fallback text used for story bosses when Hide Spoilers is enabled or battle context is hidden.")]
-    [DefaultValue("In a Battle")]
-    public string HiddenBattleFallback { get; set; } = "In a Battle";
-
-    [Category(CatFormatting)]
-    [DisplayName("Spoiler / Story Event Fallback")]
-    [Description("Fallback text used during story events or 3rd Semester scenes when Hide Spoilers is enabled.")]
-    [DefaultValue("Story Event")]
-    public string HiddenEventFallback { get; set; } = "Story Event";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden Date/Time Fallback")]
-    [Description("Fallback text used for {Date}/{TimeOfDay} when hidden or masked by Hide Spoilers. Leave empty to omit cleanly.")]
-    [DefaultValue("")]
-    public string HiddenDateFallback { get; set; } = "";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden Weather Fallback")]
-    [Description("Fallback text used for {Weather} when Show Weather is disabled. Leave empty to omit cleanly.")]
-    [DefaultValue("")]
-    public string HiddenWeatherFallback { get; set; } = "";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden Floor Fallback")]
-    [Description("Fallback text used for {Floor} when Show Palace / Mementos Floor is disabled. Leave empty to omit cleanly.")]
-    [DefaultValue("")]
-    public string HiddenFloorFallback { get; set; } = "";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden Level Fallback")]
-    [Description("Fallback text used for {Level} when Show Player Level is disabled. Leave empty to omit cleanly.")]
-    [DefaultValue("")]
-    public string HiddenLevelFallback { get; set; } = "";
-
-    [Category(CatFormatting)]
-    [DisplayName("Hidden Yen Fallback")]
-    [Description("Fallback text used for {Yen} when Show Yen is disabled. Leave empty to omit cleanly.")]
-    [DefaultValue("")]
-    public string HiddenYenFallback { get; set; } = "";
-
-    [Category(CatVisuals)]
-    [DisplayName("Show Large Image")]
-    [Description("Displays a large artwork asset for the current location, Palace, or title logo.")]
+    [Category(CatVisibility)]
+    [DisplayName("Show Persona 5 Royal Logo")]
+    [Description("Shows the Persona 5 Royal artwork on your Discord activity card.")]
     [DefaultValue(true)]
     public bool ShowLargeImage { get; set; } = true;
 
-    [Category(CatVisuals)]
-    [DisplayName("Large Image Tooltip Format")]
-    [Description("Hover tooltip template for the Large Image. Supports the same {Tokens} as Details/State.")]
+    [Category(CatAdvanced)]
+    [DisplayName("Update Interval (Seconds)")]
+    [Description("How often to check the game for status changes (1-60 seconds). Default: 5. Most users don't need to change this.")]
+    [DefaultValue(5)]
+    public int UpdateIntervalSeconds { get; set; } = 5;
+
+    [Category(CatAdvanced)]
+    [DisplayName("Custom Top Line (Custom Style Only)")]
+    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Level}, {Yen}, {Activity}.")]
+    [DefaultValue("{Location}")]
+    public string CustomDetailsFormat { get; set; } = "{Location}";
+
+    [Category(CatAdvanced)]
+    [DisplayName("Custom Bottom Line (Custom Style Only)")]
+    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Level}, {Yen}, {Activity}.")]
+    [DefaultValue("{Date} - {TimeOfDay} | {Weather} | {Yen}")]
+    public string CustomStateFormat { get; set; } = "{Date} - {TimeOfDay} | {Weather} | {Yen}";
+
+    [Category(CatAdvanced)]
+    [DisplayName("Custom Palace Top Line (Custom Style Only)")]
+    [Description("Only used when Display Style = Custom while inside a Palace or Mementos.")]
+    [DefaultValue("{Palace} - {Floor}")]
+    public string CustomPalaceDetailsFormat { get; set; } = "{Palace} - {Floor}";
+
+    [Category(CatAdvanced)]
+    [DisplayName("Custom Battle Top Line (Custom Style Only)")]
+    [Description("Only used when Display Style = Custom while in battle.")]
+    [DefaultValue("In Battle - {Location}")]
+    public string CustomBattleDetailsFormat { get; set; } = "In Battle - {Location}";
+
+    [Category(CatAdvanced)]
+    [DisplayName("Custom Battle Bottom Line (Custom Style Only)")]
+    [Description("Only used when Display Style = Custom while in battle.")]
+    [DefaultValue("Lv. {Level} | {Floor}")]
+    public string CustomBattleStateFormat { get; set; } = "Lv. {Level} | {Floor}";
+
+    [Category(CatAdvanced)]
+    [DisplayName("Logo Hover Text")]
+    [Description("Text shown when hovering over the Persona 5 Royal logo in Discord. Supports {Tokens}.")]
     [DefaultValue("{Location}")]
     public string LargeImageTextFormat { get; set; } = "{Location}";
 
-    [Category(CatVisuals)]
-    [DisplayName("Default Large Image Asset Key")]
-    [Description("Discord Developer Portal asset key used for the Large Image (upload your logo under this exact key).")]
+    [Category(CatAdvanced)]
+    [DisplayName("Discord Application ID")]
+    [Description("Leave as default unless you created your own Discord Developer Portal app.")]
+    [DefaultValue("1575721357902086244")]
+    public string DiscordApplicationId { get; set; } = "1575721357902086244";
+
+    [Category(CatAdvanced)]
+    [DisplayName("Discord Logo Asset Key")]
+    [Description("Asset name uploaded in your Discord App's Art Assets. Leave as 'p5r_logo' unless using your own App ID.")]
     [DefaultValue("p5r_logo")]
-    public string DefaultLargeImageKey { get; set; } = "p5r_logo";
+    public string LargeImageAssetKey { get; set; } = "p5r_logo";
 
-    [Category(CatVisuals)]
-    [DisplayName("Show Small Image")]
-    [Description("Displays a small corner badge icon (requires uploading time_*/weather_*/phantom_thief assets in Discord).")]
+    [Category(CatAdvanced)]
+    [DisplayName("Debug Logging")]
+    [Description("Prints diagnostic state & Discord logs to the Reloaded-II console. Leave off unless troubleshooting.")]
     [DefaultValue(false)]
-    public bool ShowSmallImage { get; set; } = false;
-
-    [Category(CatVisuals)]
-    [DisplayName("Small Image Icon Source")]
-    [Description("Selects which state drives the small badge icon asset key.")]
-    [DefaultValue(SmallImageIconMode.TimeOfDay)]
-    public SmallImageIconMode SmallImageMode { get; set; } = SmallImageIconMode.TimeOfDay;
-
-    [Category(CatVisuals)]
-    [DisplayName("Small Image Tooltip Format")]
-    [Description("Hover tooltip template for the Small Image. Supports the same {Tokens} as Details/State.")]
-    [DefaultValue("{TimeOfDay} | {Weather}")]
-    public string SmallImageTextFormat { get; set; } = "{TimeOfDay} | {Weather}";
-}
-
-public enum SmallImageIconMode
-{
-    TimeOfDay,
-    Weather,
-    PhantomThief
+    public bool DebugLogging { get; set; } = false;
 }
 
 /// <summary>

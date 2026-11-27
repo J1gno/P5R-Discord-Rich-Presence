@@ -36,6 +36,9 @@ public class Configurable<TParentType> : IUpdatableConfigurable
     [Browsable(false)]
     private static readonly object ReadLock = new();
 
+    [Browsable(false)]
+    private bool _disposed;
+
     private void Initialize(string filePath, string configName)
     {
         FilePath = filePath;
@@ -46,7 +49,9 @@ public class Configurable<TParentType> : IUpdatableConfigurable
 
     public void DisposeEvents()
     {
+        _disposed = true;
         ConfigWatcher?.Dispose();
+        ConfigWatcher = null;
         ConfigurationUpdated = null;
     }
 
@@ -65,10 +70,23 @@ public class Configurable<TParentType> : IUpdatableConfigurable
     {
         lock (ReadLock)
         {
-            var newConfig = Utilities.TryGetValue(() => ReadFrom(FilePath!, ConfigName!), 250, 2);
-            newConfig.ConfigurationUpdated = ConfigurationUpdated;
-            DisposeEvents();
-            newConfig.ConfigurationUpdated?.Invoke(newConfig);
+            // FileSystemWatcher.Changed routinely fires twice per save; ignore duplicate events after disposal
+            // so we never overwrite the new instance's ConfigurationUpdated handler with null.
+            if (_disposed)
+                return;
+
+            try
+            {
+                var newConfig = Utilities.TryGetValue(() => ReadFrom(FilePath!, ConfigName!), 1000, 10);
+                var subscribers = ConfigurationUpdated;
+                newConfig.ConfigurationUpdated = subscribers;
+                DisposeEvents();
+                subscribers?.Invoke(newConfig);
+            }
+            catch
+            {
+                // Never let a transient file-lock or malformed edit crash P5R.exe on a ThreadPool thread.
+            }
         }
     }
 
