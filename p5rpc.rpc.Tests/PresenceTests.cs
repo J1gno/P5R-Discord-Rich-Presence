@@ -23,16 +23,75 @@ public class PresenceTests
             DayOfWeek = DayOfWeek.Monday,
             TimeOfDay = P5RTimeOfDay.AfterSchool,
             Weather = P5RWeather.Rain,
-            LocationName = "Cafe Leblanc",
+            LocationName = "Café Leblanc",
             PlayerLevel = 12,
             Yen = 54000
         };
 
         var presence = Mod.BuildPresence(state, config, SessionStart, null);
 
-        Assert.Equal("Cafe Leblanc", presence.Details);
-        Assert.Equal("04/18 (Mon) - After School | Rain", presence.State);
+        Assert.Equal("Café Leblanc", presence.Details);
+        Assert.Equal("04/18 (Mon) - After School | Rain | Lv. 12", presence.State);
         Assert.Equal("p5r_logo", presence.Assets.LargeImageKey);
+    }
+
+    [Fact]
+    public void BuildPresence_ShowPlayerLevelToggle_WorksAcrossAllActivities()
+    {
+        var overworld = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.Field,
+            Activity = P5RActivityKind.Overworld,
+            Date = new DateOnly(2016, 6, 23),
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            Weather = P5RWeather.Rain,
+            LocationName = "Café Leblanc",
+            PlayerLevel = 81,
+            Yen = 8466
+        };
+
+        var palace = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.Field,
+            Activity = P5RActivityKind.Palace,
+            Date = new DateOnly(2016, 6, 22),
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            LocationName = "Kaneshiro's Bank",
+            PalaceName = "Kaneshiro's Bank",
+            FloorName = "Area 1",
+            IsInPalace = true,
+            PlayerLevel = 81,
+            Yen = 8466
+        };
+
+        var battle = palace with
+        {
+            Sequence = P5RSequenceType.Battle,
+            Activity = P5RActivityKind.Battle,
+            IsInBattle = true
+        };
+
+        var levelOn = new Config { ShowPlayerLevel = true, ShowYen = true };
+        var levelOff = new Config { ShowPlayerLevel = false, ShowYen = true };
+
+        Assert.Equal("06/23 (Thu) - After School | Rain | Lv. 81 | ¥8,466", Mod.BuildPresence(overworld, levelOn, SessionStart, null).State);
+        Assert.Equal("06/23 (Thu) - After School | Rain | ¥8,466", Mod.BuildPresence(overworld, levelOff, SessionStart, null).State);
+
+        Assert.Equal("06/22 (Wed) - After School | Lv. 81 | ¥8,466", Mod.BuildPresence(palace, levelOn, SessionStart, null).State);
+        Assert.Equal("06/22 (Wed) - After School | ¥8,466", Mod.BuildPresence(palace, levelOff, SessionStart, null).State);
+
+        Assert.Equal("Lv. 81 | Area 1 | ¥8,466", Mod.BuildPresence(battle, levelOn, SessionStart, BattleStart).State);
+        Assert.Equal("Area 1 | ¥8,466", Mod.BuildPresence(battle, levelOff, SessionStart, BattleStart).State);
+
+        var customOff = new Config
+        {
+            DisplayStyle = PresenceDisplayStyle.Custom,
+            ShowPlayerLevel = false,
+            CustomStateFormat = "Lv. {Level} Exploring"
+        };
+        Assert.Equal("Exploring", Mod.BuildPresence(overworld, customOff, SessionStart, null).State);
     }
 
     [Fact]
@@ -63,26 +122,33 @@ public class PresenceTests
     [Fact]
     public void BuildPresence_DetailedAndMinimalPresets_ChangeDisplayedFields()
     {
-        var state = new P5RGameState
+        var palace = new P5RGameState
         {
             IsReady = true,
             Sequence = P5RSequenceType.Field,
-            Activity = P5RActivityKind.Overworld,
+            Activity = P5RActivityKind.Palace,
             Month = 6,
             Day = 23,
             Date = new DateOnly(2016, 6, 23),
             DayOfWeek = DayOfWeek.Thursday,
             TimeOfDay = P5RTimeOfDay.AfterSchool,
             Weather = P5RWeather.Rain,
-            LocationName = "Shinjuku",
+            LocationName = "Kaneshiro's Bank",
+            PalaceName = "Kaneshiro's Bank",
+            FloorName = "Area 1",
+            IsInPalace = true,
             PlayerLevel = 81,
             Yen = 8046
         };
 
-        var detailed = Mod.BuildPresence(state, new Config { DisplayStyle = PresenceDisplayStyle.Detailed, ShowYen = true }, SessionStart, null);
+        var standard = Mod.BuildPresence(palace, new Config { DisplayStyle = PresenceDisplayStyle.Standard, ShowYen = true }, SessionStart, null);
+        Assert.Equal("06/23 (Thu) - After School | Lv. 81 | ¥8,046", standard.State);
+
+        var detailed = Mod.BuildPresence(palace, new Config { DisplayStyle = PresenceDisplayStyle.Detailed, ShowYen = true }, SessionStart, null);
         Assert.Equal("06/23 (Thu) - After School | Rain | Lv. 81 | ¥8,046", detailed.State);
 
-        var minimal = Mod.BuildPresence(state, new Config { DisplayStyle = PresenceDisplayStyle.Minimal, ShowYen = true }, SessionStart, null);
+        var minimal = Mod.BuildPresence(palace, new Config { DisplayStyle = PresenceDisplayStyle.Minimal, ShowYen = true }, SessionStart, null);
+        Assert.Equal("Kaneshiro's Bank", minimal.Details);
         Assert.Equal("06/23 (Thu) - After School", minimal.State);
     }
 
@@ -126,14 +192,14 @@ public class PresenceTests
             IsReady = true,
             Sequence = P5RSequenceType.Field,
             Activity = P5RActivityKind.Overworld,
-            LocationName = "Cafe Leblanc",
+            LocationName = "Café Leblanc",
             PlayerLevel = 55,
             Yen = 12000
         };
 
         var presence = Mod.BuildPresence(state, config, SessionStart, null);
 
-        Assert.Equal("Hanging out at Cafe Leblanc", presence.Details);
+        Assert.Equal("Hanging out at Café Leblanc", presence.Details);
         Assert.Equal("Lv. 55 | ¥12,000", presence.State);
     }
 
@@ -285,13 +351,22 @@ public class PresenceTests
 
     [Theory]
     [InlineData(1, 1, "Shibuya - Station Square")]
+    [InlineData(1, 5, "Shibuya - Ginza Line Gate")]
+    [InlineData(1, 6, "Shibuya - Accessway (Hideout)")]
     [InlineData(2, 6, "Shujin Academy - Class 2-D")]
-    [InlineData(3, 2, "Cafe Leblanc")]
+    [InlineData(2, 16, "Shujin Academy - Counseling Room")]
+    [InlineData(3, 2, "Café Leblanc")]
     [InlineData(5, 1, "Kichijoji")]
     [InlineData(6, 1, "Shinjuku")]
     [InlineData(7, 1, "Akihabara")]
+    [InlineData(8, 2, "Ginza - Sushi Shop")]
     [InlineData(9, 2, "Yongen-Jaya")]
+    [InlineData(10, 12, "Shinjuku - Crossroads")]
     [InlineData(11, 5, "Aoyama-Itchome")]
+    [InlineData(13, 15, "Hawaii - Hotel")]
+    [InlineData(20, 13, "Maihama - Destinyland")]
+    [InlineData(21, 1, "Hometown")]
+    [InlineData(22, 1, "Thieves Den")]
     public void ResolveFieldInfo_OverworldMajors_MatchP5RFieldTable(short major, short minor, string expected)
     {
         var resolved = P5RStateReader.ResolveFieldInfo(
@@ -303,21 +378,180 @@ public class PresenceTests
     }
 
     [Theory]
-    [InlineData(159, 51, "Shido's Cruiser (Safe Room)", P5RActivityKind.SafeRoom, true)]
-    [InlineData(160, 2, "Qliphoth World", P5RActivityKind.Palace, true)]
-    [InlineData(161, 1, "Depths of Mementos", P5RActivityKind.Palace, true)]
-    [InlineData(162, 51, "Maruki's Laboratory (Safe Room)", P5RActivityKind.SafeRoom, true)]
-    [InlineData(190, 1, "Mementos", P5RActivityKind.Mementos, false)]
-    public void ResolveFieldInfo_LateGamePalacesSafeRoomsAndGenericMementos_ResolveAccurately(
-        short major, short minor, string expectedLocation, P5RActivityKind expectedActivity, bool expectedSpoiler)
+    [InlineData(150, 2, "Casino", "Escape Route", P5RActivityKind.Palace, false, false, 0)]
+    [InlineData(154, 2, "Kaneshiro's Bank", "Front Hall", P5RActivityKind.Palace, false, false, 0)]
+    [InlineData(159, 4, "Shido's Cruiser", "Central Passage", P5RActivityKind.Palace, true, false, 0)]
+    [InlineData(159, 51, "Shido's Cruiser (Safe Room)", "Safe Room", P5RActivityKind.SafeRoom, true, false, 0)]
+    [InlineData(160, 2, "Qliphoth World", "Path to the Grail 1F", P5RActivityKind.Palace, true, false, 0)]
+    [InlineData(160, 10, "Velvet Room", "", P5RActivityKind.VelvetRoom, true, false, 0)]
+    [InlineData(161, 1, "Depths of Mementos", "Entrance", P5RActivityKind.Palace, true, false, 0)]
+    [InlineData(162, 51, "Maruki's Laboratory (Safe Room)", "Safe Room", P5RActivityKind.SafeRoom, true, false, 0)]
+    [InlineData(59, 131, "Shido's Cruiser", "Story Area", P5RActivityKind.Palace, true, false, 0)]
+    [InlineData(254, 10, "Kaneshiro's Bank", "Center Vault", P5RActivityKind.Battle, false, false, 0)]
+    [InlineData(190, 1, "Mementos", "Entrance", P5RActivityKind.Mementos, false, false, 0)]
+    [InlineData(191, 1, "Mementos: Path of Qimranut", "Area 1", P5RActivityKind.Mementos, false, false, 1)]
+    [InlineData(191, 51, "Mementos: Path of Aiyatsbus", "Area 4", P5RActivityKind.Mementos, false, false, 4)]
+    [InlineData(192, 1, "Mementos: Path of Sheriruth", "Area 52", P5RActivityKind.Mementos, true, false, 52)]
+    [InlineData(192, 61, "Mementos: Path of Iweleth", "Path End", P5RActivityKind.Mementos, true, false, 0)]
+    [InlineData(192, 62, "Mementos: Hall of the Grail", "Final Area", P5RActivityKind.Mementos, true, false, 0)]
+    [InlineData(193, 15, "Mementos: Path of Chemdah", "Area 5 (Rest Area)", P5RActivityKind.SafeRoom, false, true, 5)]
+    [InlineData(193, 51, "Mementos: Path of Kaitul", "", P5RActivityKind.Mementos, false, false, 0)]
+    [InlineData(194, 1, "Mementos: Path of Akzeriyyuth", "Area 32", P5RActivityKind.Mementos, false, false, 32)]
+    [InlineData(194, 51, "Mementos: Path of Adyeshach", "Area 45", P5RActivityKind.Mementos, false, false, 45)]
+    [InlineData(195, 11, "Mementos: Path of Da'at", "Cognitive Control Room", P5RActivityKind.Mementos, true, false, 16)]
+    public void ResolveFieldInfo_LateGamePalacesSafeRoomsAndMementos_ResolveAccurately(
+        short major, short minor, string expectedLocation, string expectedFloor,
+        P5RActivityKind expectedActivity, bool expectedSpoiler, bool isSafeRoomFlag, int mementosFloor)
     {
         var resolved = P5RStateReader.ResolveFieldInfo(
             major, minor, P5RSequenceType.Field,
-            isSafeRoomFlag: false, mementosFloor: 0, isStoryBoss: false, isThirdSemester: false);
+            isSafeRoomFlag: isSafeRoomFlag, mementosFloor: mementosFloor, isStoryBoss: false, isThirdSemester: false);
 
         Assert.Equal(expectedActivity, resolved.Activity);
         Assert.Equal(expectedLocation, resolved.LocationName);
+        Assert.Equal(expectedFloor, resolved.FloorName);
         Assert.Equal(expectedSpoiler, resolved.IsSpoiler);
+    }
+
+    [Fact]
+    public void BuildPresence_OverworldSpoilerAndZeroYen_HandledProperly()
+    {
+        var odaiba = P5RStateReader.ResolveFieldInfo(12, 28, P5RSequenceType.Field, false, 0, false, false);
+        var state = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.Field,
+            Activity = odaiba.Activity,
+            Date = new DateOnly(2016, 10, 3),
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            Weather = P5RWeather.Clear,
+            LocationName = odaiba.LocationName,
+            IsSpoilerArea = odaiba.IsSpoiler,
+            HasPlayerStats = true,
+            PlayerLevel = 45,
+            Yen = 0
+        };
+
+        var masked = Mod.BuildPresence(state, new Config { HideSpoilers = true, ShowYen = true }, SessionStart, null);
+        Assert.Equal("Exploring Tokyo", masked.Details);
+        Assert.Equal("10/03 (Mon) - After School | Lv. 45 | ¥0", masked.State);
+
+        var unmasked = Mod.BuildPresence(state, new Config { HideSpoilers = false, ShowYen = true }, SessionStart, null);
+        Assert.Equal("Odaiba - Construction Site", unmasked.Details);
+        Assert.Equal("10/03 (Mon) - After School | Clear | Lv. 45 | ¥0", unmasked.State);
+    }
+
+    [Fact]
+    public void BuildPresence_TransitionAndCutsceneAfterSpoilerPalace_ShowsTransitionNotPalace()
+    {
+        var config = new Config { HideSpoilers = true };
+        var transition = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.DungeonResult,
+            Activity = P5RActivityKind.Loading,
+            IsLoading = true,
+            IsSpoilerArea = true,
+            Date = new DateOnly(2016, 12, 9),
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            LocationName = "Reviewing Infiltration Log",
+            PlayerLevel = 99
+        };
+
+        var presence = Mod.BuildPresence(transition, config, SessionStart, null);
+        Assert.Equal("Reviewing Infiltration Log", presence.Details);
+
+        var cutscene = transition with
+        {
+            Sequence = P5RSequenceType.Movie,
+            Activity = P5RActivityKind.Event,
+            IsLoading = false,
+            IsSpoilerArea = false,
+            LocationName = "Watching an Anime Cutscene"
+        };
+        var cutscenePresence = Mod.BuildPresence(cutscene, config, SessionStart, null);
+        Assert.Equal("Watching an Anime Cutscene", cutscenePresence.Details);
+    }
+
+    [Fact]
+    public void BuildInheritedBattleState_PreservesPalaceFloorAndSpoilerFlagWhenFieldIsSentinel()
+    {
+        var palacePrior = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.Field,
+            Activity = P5RActivityKind.Palace,
+            Month = 6,
+            Day = 22,
+            Date = new DateOnly(2016, 6, 22),
+            DayOfWeek = DayOfWeek.Wednesday,
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            Weather = P5RWeather.Cloudy,
+            FieldMajor = 154,
+            FieldMinor = 2,
+            LocationName = "Kaneshiro's Bank",
+            PalaceName = "Kaneshiro's Bank",
+            FloorName = "Area 2",
+            IsInPalace = true,
+            PlayerLevel = 81,
+            Yen = 8466
+        };
+
+        var battleState = P5RStateReader.BuildInheritedBattleState(
+            palacePrior, P5RSequenceType.Battle, 6, 22, palacePrior.Date, DayOfWeek.Wednesday,
+            P5RTimeOfDay.AfterSchool, P5RWeather.Cloudy, false, false, 81, 8466);
+
+        var presence = Mod.BuildPresence(battleState, new Config { HideSpoilers = false }, SessionStart, BattleStart);
+        Assert.Equal("In Battle - Kaneshiro's Bank", presence.Details);
+        Assert.Equal("Lv. 81 | Area 2", presence.State);
+
+        var spoilerBattle = P5RStateReader.BuildInheritedBattleState(
+            palacePrior with { LocationName = "Shido's Cruiser", PalaceName = "Shido's Cruiser", IsSpoilerArea = true },
+            P5RSequenceType.Battle, 12, 9, new DateOnly(2016, 12, 9), DayOfWeek.Friday,
+            P5RTimeOfDay.AfterSchool, P5RWeather.Clear, false, false, 99, 0);
+
+        var spoilerPresence = Mod.BuildPresence(spoilerBattle, new Config { HideSpoilers = true }, SessionStart, BattleStart);
+        Assert.Equal("In a Battle", spoilerPresence.Details);
+        Assert.Equal("Lv. 99", spoilerPresence.State);
+
+        // Velvet Room challenge battle should preserve Velvet Room context instead of generic Metaverse.
+        var velvetBattle = P5RStateReader.BuildInheritedBattleState(
+            palacePrior with { LocationName = "Velvet Room", PalaceName = string.Empty, FloorName = string.Empty, IsInPalace = false, IsVelvetRoom = true },
+            P5RSequenceType.Battle, 6, 22, palacePrior.Date, DayOfWeek.Wednesday,
+            P5RTimeOfDay.AfterSchool, P5RWeather.Cloudy, false, false, 81, 0);
+        Assert.Equal("In Battle - Velvet Room", Mod.BuildPresence(velvetBattle, new Config { HideSpoilers = false }, SessionStart, BattleStart).Details);
+
+        // Fallback when no prior Palace/Mementos exists must not repeat the word "Battle".
+        var genericBattle = P5RStateReader.BuildInheritedBattleState(
+            P5RGameState.MainMenuDefault, P5RSequenceType.Battle, 6, 22, palacePrior.Date, DayOfWeek.Wednesday,
+            P5RTimeOfDay.AfterSchool, P5RWeather.Cloudy, false, false, 81, 0);
+        var genericPresence = Mod.BuildPresence(genericBattle, new Config { HideSpoilers = false }, SessionStart, BattleStart);
+        Assert.Equal("In Battle - Metaverse", genericPresence.Details);
+    }
+
+    [Fact]
+    public void BuildPresence_VelvetRoom_OmitsWeatherInStandardAndShowsInDetailed()
+    {
+        var state = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.Field,
+            Activity = P5RActivityKind.VelvetRoom,
+            Date = new DateOnly(2016, 6, 22),
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            Weather = P5RWeather.Cloudy,
+            LocationName = "Velvet Room",
+            IsVelvetRoom = true,
+            PlayerLevel = 81,
+            Yen = 8466
+        };
+
+        var standard = Mod.BuildPresence(state, new Config { DisplayStyle = PresenceDisplayStyle.Standard }, SessionStart, null);
+        Assert.Equal("Velvet Room", standard.Details);
+        Assert.Equal("06/22 (Wed) - After School | Lv. 81", standard.State);
+
+        var detailed = Mod.BuildPresence(state, new Config { DisplayStyle = PresenceDisplayStyle.Detailed }, SessionStart, null);
+        Assert.Equal("06/22 (Wed) - After School | Cloudy | Lv. 81", detailed.State);
     }
 
     [Fact]

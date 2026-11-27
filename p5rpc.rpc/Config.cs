@@ -33,7 +33,7 @@ public class Config : Configurable<Config>
 
     [Category(CatSimple)]
     [DisplayName("Display Style")]
-    [Description("Standard: Location + Date/Time/Weather (Level in Palaces & Battles). Detailed: Always shows Joker's Level. Minimal: Location & Date/Time only. Custom: Uses the custom format templates in Advanced.")]
+    [Description("Standard: Clean layout using your checkboxes below. Detailed: Also shows Weather in Palaces/Mementos and Date/Time in Battles. Minimal: Location & Date/Time only. Custom: Uses the templates in Advanced.")]
     [DefaultValue(PresenceDisplayStyle.Standard)]
     public PresenceDisplayStyle DisplayStyle { get; set; } = PresenceDisplayStyle.Standard;
 
@@ -63,7 +63,7 @@ public class Config : Configurable<Config>
 
     [Category(CatVisibility)]
     [DisplayName("Show Tokyo Locations")]
-    [Description("Shows exact real-world places like Cafe Leblanc, Shibuya, or Kichijoji. When off, shows 'Exploring Tokyo'.")]
+    [Description("Shows exact real-world places like Café Leblanc, Shibuya, or Kichijoji. When off, shows 'Exploring Tokyo'.")]
     [DefaultValue(true)]
     public bool ShowOverworldLocation { get; set; } = true;
 
@@ -93,7 +93,7 @@ public class Config : Configurable<Config>
 
     [Category(CatVisibility)]
     [DisplayName("Show Joker's Level")]
-    [Description("Shows Joker's current level (e.g., Lv. 81). Appears in Palaces/Battles in Standard mode, or everywhere in Detailed mode.")]
+    [Description("Shows or hides Joker's current level (e.g., Lv. 81) on your Discord status. Turn off for a shorter bottom line.")]
     [DefaultValue(true)]
     public bool ShowPlayerLevel { get; set; } = true;
 
@@ -124,8 +124,8 @@ public class Config : Configurable<Config>
     [Category(CatAdvanced)]
     [DisplayName("Custom Bottom Line (Custom Style Only)")]
     [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Level}, {Yen}, {Activity}.")]
-    [DefaultValue("{Date} - {TimeOfDay} | {Weather} | {Yen}")]
-    public string CustomStateFormat { get; set; } = "{Date} - {TimeOfDay} | {Weather} | {Yen}";
+    [DefaultValue("{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}")]
+    public string CustomStateFormat { get; set; } = "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}";
 
     [Category(CatAdvanced)]
     [DisplayName("Custom Palace Top Line (Custom Style Only)")]

@@ -5,11 +5,11 @@ A simple, customizable [Reloaded-II](https://github.com/Reloaded-Project/Reloade
 ## Features
 - **Works Out of the Box:** Just install via Reloaded-II / GameBanana 1-Click Install and play — no Discord setup required.
 - **Beginner-Friendly Configuration Menu:** Customize everything live in-game inside Reloaded-II's **Configure Mod** UI with plain-English checkboxes and dropdowns (no editing code or format strings required):
-  - **Display Style Presets:** `Standard`, `Detailed` (always shows Joker's Level), `Minimal` (location + date/time only), or `Custom` (optional `{Token}` templates for power users).
+  - **Display Style Presets:** `Standard` (respects every checkbox cleanly), `Detailed` (adds Weather in Palaces/Mementos & Date/Time in Battles), `Minimal` (location + date/time only), or `Custom` (optional `{Token}` templates for power users).
   - **Date Format Dropdown:** Pick `06/23 (Thu)`, `23/06 (Thu)`, `Jun 23 (Thu)`, or `06/23`.
   - **Hide Story Spoilers:** Masks late-game Palaces, 3rd Semester dates/areas, Path of Da'at, and story bosses.
   - **One-Click Toggles:** Show or hide Tokyo locations, Palace/Mementos details, Date & Time, Weather, Battle Status, Joker's Level, Yen (`¥`), Playtime Timer, and Logo.
-- **Live Game State via `p5rpc.lib`:** Tracks Shibuya, Shujin Academy, Cafe Leblanc, Yongen-Jaya, Kichijoji, Shinjuku, Akihabara, Aoyama-Itchome, Velvet Room, Palaces, Safe Rooms, Mementos paths/floors, Story Events, Battles, Level, and Yen.
+- **Live Game State via `p5rpc.lib`:** Tracks Shibuya, Shujin Academy, Café Leblanc, Yongen-Jaya, Kichijoji, Shinjuku, Akihabara, Aoyama-Itchome, Velvet Room, Thieves Den, Palaces, Safe Rooms, Mementos paths/floors, Story Events, Battles, Level, and Yen.
 - **GameBanana 1-Click Install Compatible:** Automatically downloads required dependencies (`reloaded.sharedlib.hooks`, `Reloaded.Memory.SigScan.ReloadedII`, `SharedScans.Reloaded`, `p5rpc.lib`).
 
 ## Installation

@@ -112,6 +112,13 @@ public class StressTests
                     Assert.DoesNotContain(sp, presence.State ?? string.Empty);
                 }
             }
+
+            // When ShowPlayerLevel is disabled, preset modes must never render a dangling "Lv." label.
+            if (!config.ShowPlayerLevel && config.DisplayStyle != PresenceDisplayStyle.Custom)
+            {
+                Assert.DoesNotContain("Lv.", presence.Details ?? string.Empty);
+                Assert.DoesNotContain("Lv.", presence.State ?? string.Empty);
+            }
         });
     }
 
@@ -150,8 +157,10 @@ public class StressTests
         Assert.Equal("Take Your Time...",
             P5RStateReader.ResolveTransitionLabel(P5RSequenceType.Load, P5RStateReader.LastFieldContext.None));
 
-        Assert.Equal("Leaving the Metaverse",
+        Assert.Equal("In a Palace Scene",
             P5RStateReader.ResolveEventLabel(P5RTimeOfDay.AfterSchool, DayOfWeek.Wednesday, P5RStateReader.LastFieldContext.Palace));
+        Assert.Equal("In a Mementos Scene",
+            P5RStateReader.ResolveEventLabel(P5RTimeOfDay.AfterSchool, DayOfWeek.Wednesday, P5RStateReader.LastFieldContext.Mementos));
         Assert.Equal("Commuting on the Train",
             P5RStateReader.ResolveEventLabel(P5RTimeOfDay.EarlyMorning, DayOfWeek.Thursday, P5RStateReader.LastFieldContext.Overworld));
         Assert.Equal("Attending Class",
@@ -162,7 +171,7 @@ public class StressTests
             P5RStateReader.ResolveEventLabel(P5RTimeOfDay.Lunchtime, DayOfWeek.Thursday, P5RStateReader.LastFieldContext.Overworld));
         Assert.Equal("Late-Night Group Chat",
             P5RStateReader.ResolveEventLabel(P5RTimeOfDay.LateNight, DayOfWeek.Thursday, P5RStateReader.LastFieldContext.Leblanc));
-        Assert.Equal("Catching Up at Leblanc",
+        Assert.Equal("Catching Up at Café Leblanc",
             P5RStateReader.ResolveEventLabel(P5RTimeOfDay.Evening, DayOfWeek.Thursday, P5RStateReader.LastFieldContext.Leblanc));
         Assert.Equal("Consulting the Velvet Room",
             P5RStateReader.ResolveEventLabel(P5RTimeOfDay.AfterSchool, DayOfWeek.Thursday, P5RStateReader.LastFieldContext.VelvetRoom));

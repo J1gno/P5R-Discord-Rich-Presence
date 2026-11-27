@@ -39,8 +39,12 @@ public sealed class Mod : ModBase
     private Timer? _pollTimer;
     private DateTime _sessionStartUtc = DateTime.UtcNow;
     private DateTime? _battleStartUtc;
+    private int _lastBattleId;
+    private int _pollInFlight;
     private DateTime _nextReconnectAttemptUtc = DateTime.MinValue;
     private string _lastPresenceFingerprint = string.Empty;
+    private P5RGameState? _lastRenderedState;
+    private Config? _lastRenderedConfig;
     private bool _isSuspended;
     private bool _isDisposed;
 
@@ -64,8 +68,9 @@ public sealed class Mod : ModBase
             sharedScans,
             _logger,
             () => _configuration.DebugLogging,
-            () => _configuration.ShowPlayerLevel,
-            () => _configuration.ShowYen);
+            () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowWeather,
+            () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowPlayerLevel,
+            () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowYen);
 
         lock (_syncLock)
         {
@@ -115,31 +120,53 @@ public sealed class Mod : ModBase
                 _pollTimer?.Change(newIntervalMs, newIntervalMs);
 
             _lastPresenceFingerprint = string.Empty;
-            if (!_isSuspended)
-                UpdatePresenceLocked();
+            var cachedState = _lastRenderedState;
+            _lastRenderedState = null;
+            _lastRenderedConfig = null;
+            _stateReader.InvalidateCache();
+
+            // Re-render immediately from cached state while inside _syncLock so ConfigurationUpdated never
+            // blocks on p5rpc.lib's MainLoop if P5R's window is paused; the next timer tick refreshes FlowCaller data.
+            if (!_isSuspended && cachedState != null)
+                ApplyPresenceLocked(cachedState);
+            else if (!_isSuspended)
+                _pollTimer?.Change(0, newIntervalMs);
         }
     }
 
     private void OnPollTick(object? state)
     {
-        if (!Monitor.TryEnter(_syncLock))
+        // Guard polling with a non-blocking atomic flag and read P5R state OUTSIDE _syncLock so a stalled
+        // game MainLoop inside p5rpc.lib FlowCaller can never deadlock ConfigurationUpdated, Suspend, or Unload.
+        if (Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0)
             return;
 
         try
         {
-            if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
-                return;
-
-            if (_discordClient == null || _discordClient.IsDisposed)
+            lock (_syncLock)
             {
-                if (DateTime.UtcNow < _nextReconnectAttemptUtc)
+                if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                     return;
 
-                if (!EnsureDiscordClientLocked(forceRecreate: false))
-                    return;
+                if (_discordClient == null || _discordClient.IsDisposed)
+                {
+                    if (DateTime.UtcNow < _nextReconnectAttemptUtc)
+                        return;
+
+                    if (!EnsureDiscordClientLocked(forceRecreate: false))
+                        return;
+                }
             }
 
-            UpdatePresenceLocked();
+            var gameState = _stateReader.ReadState();
+
+            lock (_syncLock)
+            {
+                if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
+                    return;
+
+                ApplyPresenceLocked(gameState);
+            }
         }
         catch (Exception ex)
         {
@@ -147,7 +174,7 @@ public sealed class Mod : ModBase
         }
         finally
         {
-            Monitor.Exit(_syncLock);
+            Interlocked.Exchange(ref _pollInFlight, 0);
         }
     }
 
@@ -191,6 +218,8 @@ public sealed class Mod : ModBase
             _discordClient = client;
             _activeAppId = appId;
             _lastPresenceFingerprint = string.Empty;
+            _lastRenderedState = null;
+            _lastRenderedConfig = null;
             return true;
         }
         catch (Exception ex)
@@ -225,20 +254,38 @@ public sealed class Mod : ModBase
         }
     }
 
-    private void UpdatePresenceLocked()
+    private void ApplyPresenceLocked(P5RGameState gameState)
     {
         if (_discordClient == null || _discordClient.IsDisposed)
             return;
 
-        var gameState = _stateReader.ReadState();
-
         if (gameState.IsInBattle && _configuration.ShowBattleStatus)
-            _battleStartUtc ??= DateTime.UtcNow;
+        {
+            if (_battleStartUtc == null || (gameState.BattleId != 0 && gameState.BattleId != _lastBattleId))
+            {
+                _battleStartUtc = DateTime.UtcNow;
+                _lastBattleId = gameState.BattleId;
+            }
+        }
         else
+        {
             _battleStartUtc = null;
+            _lastBattleId = 0;
+        }
+
+        // Skip template rendering and allocations entirely when state and config are unchanged.
+        if (!string.IsNullOrEmpty(_lastPresenceFingerprint) &&
+            ReferenceEquals(_configuration, _lastRenderedConfig) &&
+            gameState == _lastRenderedState)
+        {
+            return;
+        }
 
         var presence = BuildPresence(gameState, _configuration, _sessionStartUtc, _battleStartUtc);
         var fingerprint = ComputeFingerprint(presence);
+
+        _lastRenderedState = gameState;
+        _lastRenderedConfig = _configuration;
 
         if (fingerprint == _lastPresenceFingerprint)
             return;
@@ -254,7 +301,8 @@ public sealed class Mod : ModBase
         DateTime sessionStartUtc,
         DateTime? battleStartUtc)
     {
-        bool maskSpoilers = config.HideSpoilers && (state.IsSpoilerArea || state.IsThirdSemester || state.IsStoryBoss);
+        bool maskSpoilers = config.HideSpoilers &&
+            (state.IsSpoilerArea || state.IsThirdSemester || (state.IsStoryBoss && !state.IsInPalace && !state.IsInMementos));
         bool showBattle = config.ShowBattleStatus && state.IsInBattle;
         bool minimal = config.DisplayStyle == PresenceDisplayStyle.Minimal;
 
@@ -271,7 +319,8 @@ public sealed class Mod : ModBase
         string levelText = !minimal && config.ShowPlayerLevel && state.PlayerLevel > 0
             ? state.PlayerLevel.ToString(CultureInfo.InvariantCulture)
             : string.Empty;
-        string yenText = !minimal && config.ShowYen && state.Yen > 0
+        bool showYenValue = state.HasPlayerStats ? state.Yen >= 0 : state.Yen > 0;
+        string yenText = !minimal && config.ShowYen && showYenValue
             ? $"¥{state.Yen:N0}"
             : string.Empty;
         string activityText = ResolveActivityText(state, maskSpoilers, showBattle);
@@ -358,37 +407,54 @@ public sealed class Mod : ModBase
         if (showBattle)
         {
             string details = maskSpoilers ? HiddenBattleText : "In Battle - {Location}";
-            string bottom = config.DisplayStyle == PresenceDisplayStyle.Minimal
-                ? "{Date} - {TimeOfDay}"
-                : "Lv. {Level} | {Floor} | {Yen}";
+            string bottom = config.DisplayStyle switch
+            {
+                PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | Lv. {Level} | {Floor} | {Yen}",
+                _ => "Lv. {Level} | {Floor} | {Yen}"
+            };
             return (details, bottom);
         }
 
         if (state.Activity is P5RActivityKind.Event or P5RActivityKind.Loading)
         {
-            string bottom = config.DisplayStyle == PresenceDisplayStyle.Detailed
-                ? "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}"
-                : config.DisplayStyle == PresenceDisplayStyle.Minimal
-                    ? "{Date} - {TimeOfDay}"
-                    : "{Date} - {TimeOfDay} | {Weather} | {Yen}";
+            string bottom = config.DisplayStyle switch
+            {
+                PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
+                _ => state.IsMetaverseContext
+                    ? "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+                    : "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}"
+            };
             return ("{Location}", bottom);
         }
 
         if (state.IsInPalace || state.IsInMementos)
         {
             string details = "{Palace} - {Floor}";
-            string bottom = config.DisplayStyle == PresenceDisplayStyle.Minimal
-                ? "{Date} - {TimeOfDay}"
-                : "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}";
+            string bottom = config.DisplayStyle switch
+            {
+                PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
+                _ => "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+            };
             return (details, bottom);
         }
 
-        string overworldBottom = config.DisplayStyle switch
+        if (state.Activity == P5RActivityKind.VelvetRoom)
         {
-            PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
-            PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-            _ => "{Date} - {TimeOfDay} | {Weather} | {Yen}"
-        };
+            string bottom = config.DisplayStyle switch
+            {
+                PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
+                _ => "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+            };
+            return ("{Location}", bottom);
+        }
+
+        string overworldBottom = config.DisplayStyle == PresenceDisplayStyle.Minimal
+            ? "{Date} - {TimeOfDay}"
+            : "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}";
 
         return ("{Location}", overworldBottom);
     }
@@ -455,6 +521,16 @@ public sealed class Mod : ModBase
         if (state.Activity == P5RActivityKind.MainMenu)
             return "Title Screen";
 
+        if (state.Activity == P5RActivityKind.Loading)
+            return string.IsNullOrWhiteSpace(state.LocationName) ? "Take Your Time..." : state.LocationName;
+
+        if (state.Activity == P5RActivityKind.Event)
+        {
+            if (maskSpoilers)
+                return HiddenEventText;
+            return string.IsNullOrWhiteSpace(state.LocationName) ? HiddenEventText : state.LocationName;
+        }
+
         if (state.IsInPalace)
         {
             if (maskSpoilers || !config.ShowPalaceAndMementosFloor)
@@ -469,16 +545,6 @@ public sealed class Mod : ModBase
             return state.LocationName;
         }
 
-        if (state.Activity == P5RActivityKind.Event)
-        {
-            if (maskSpoilers)
-                return HiddenEventText;
-            return string.IsNullOrWhiteSpace(state.LocationName) ? HiddenEventText : state.LocationName;
-        }
-
-        if (state.Activity == P5RActivityKind.Loading)
-            return string.IsNullOrWhiteSpace(state.LocationName) ? "Take Your Time..." : state.LocationName;
-
         if (state.Activity == P5RActivityKind.VelvetRoom)
             return "Velvet Room";
 
@@ -489,7 +555,10 @@ public sealed class Mod : ModBase
             return maskSpoilers ? HiddenBattleText : state.LocationName;
         }
 
-        return config.ShowOverworldLocation ? state.LocationName : HiddenLocationText;
+        if (!config.ShowOverworldLocation || (config.HideSpoilers && state.IsSpoilerArea))
+            return HiddenLocationText;
+
+        return state.LocationName;
     }
 
     private static string ResolveActivityText(P5RGameState state, bool maskSpoilers, bool showBattle)
@@ -511,6 +580,7 @@ public sealed class Mod : ModBase
     }
 
     private static readonly Regex TokenRegex = new(@"\{([A-Za-z0-9_]+)\}", RegexOptions.Compiled);
+    private static readonly Regex EmptyLevelTokenRegex = new(@"\bLv\.?\s*\{Level\}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex EmptyParensRegex = new(@"\(\s*\)", RegexOptions.Compiled);
     private static readonly Regex EmptyLevelRegex = new(@"\bLv\.\s*(?=$|[|\-•)])", RegexOptions.Compiled);
     private static readonly Regex DuplicateSeparatorRegex = new(@"(?:\s*[|\-•]\s*){2,}", RegexOptions.Compiled);
@@ -522,7 +592,11 @@ public sealed class Mod : ModBase
         if (string.IsNullOrWhiteSpace(template))
             return string.Empty;
 
-        string replaced = TokenRegex.Replace(template, match =>
+        string working = (!tokens.TryGetValue("Level", out var lv) || string.IsNullOrWhiteSpace(lv))
+            ? EmptyLevelTokenRegex.Replace(template, string.Empty)
+            : template;
+
+        string replaced = TokenRegex.Replace(working, match =>
             tokens.TryGetValue(match.Groups[1].Value, out var value) ? value ?? string.Empty : string.Empty);
 
         // Strip empty wrappers and dangling separators when toggles hide individual tokens.
@@ -604,6 +678,8 @@ public sealed class Mod : ModBase
             _isSuspended = false;
             _sessionStartUtc = DateTime.UtcNow;
             _lastPresenceFingerprint = string.Empty;
+            _lastRenderedState = null;
+            _lastRenderedConfig = null;
             if (_configuration.EnableRpc)
                 _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
         }
@@ -657,8 +733,7 @@ public sealed class Mod : ModBase
 
         public void Trace(string message, params object[] args)
         {
-            if (_isDebugEnabled())
-                _logger.WriteLine($"[{_modId}][Discord] {FormatSafe(message, args)}");
+            // Skip DiscordRPC's verbose per-frame pipe read/write traces to avoid console I/O overhead.
         }
 
         public void Info(string message, params object[] args)
@@ -673,7 +748,19 @@ public sealed class Mod : ModBase
         public void Error(string message, params object[] args) =>
             _logger.WriteLine($"[{_modId}][Discord] {FormatSafe(message, args)}", Color.Red);
 
-        private static string FormatSafe(string message, object[] args) =>
-            args is { Length: > 0 } ? string.Format(CultureInfo.InvariantCulture, message, args) : message;
+        private static string FormatSafe(string message, object[] args)
+        {
+            if (args is not { Length: > 0 })
+                return message;
+
+            try
+            {
+                return string.Format(CultureInfo.InvariantCulture, message, args);
+            }
+            catch (FormatException)
+            {
+                return message;
+            }
+        }
     }
 }
