@@ -72,6 +72,8 @@ public sealed class Mod : ModBase
             () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowPlayerLevel,
             () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowYen);
 
+        _stateReader.SequenceTransitionDetected += OnSequenceTransitionDetected;
+
         lock (_syncLock)
         {
             if (_configuration.EnableRpc)
@@ -83,6 +85,19 @@ public sealed class Mod : ModBase
         }
 
         _logger.WriteLine($"[{_modConfig.ModId}] Initialized Persona 5 Royal Rich Presence.");
+    }
+
+    private void OnSequenceTransitionDetected(P5RSequenceType sequence)
+    {
+        // Trigger a quick ~300ms poll on major sequence transitions (Battle, Field, Load -> Field)
+        // so fast battles and in-game save loads appear immediately instead of waiting up to UpdateIntervalSeconds.
+        lock (_syncLock)
+        {
+            if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
+                return;
+
+            _pollTimer?.Change(300, GetPollingIntervalMs(_configuration));
+        }
     }
 
     public override void ConfigurationUpdated(Config configuration)
@@ -696,6 +711,7 @@ public sealed class Mod : ModBase
                 return;
 
             _isDisposed = true;
+            _stateReader.SequenceTransitionDetected -= OnSequenceTransitionDetected;
             _pollTimer?.Dispose();
             _pollTimer = null;
             TeardownDiscordClientLocked();

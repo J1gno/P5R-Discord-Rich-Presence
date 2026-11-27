@@ -214,31 +214,41 @@ public class StateReaderFlowTests
         Assert.Equal(6, initial.Month);
         Assert.Equal(81, initial.PlayerLevel);
 
-        // Case A: P5R is mid-deserialization (FLD_CHECK_SAVE_DATA_LOAD == 1) with new stats but old field/date still in globals.
-        harness.SaveDataLoading = 1;
-        harness.Level = 99;
-        harness.Yen = 9305390;
-
-        var midLoad = reader.ReadState();
-        Assert.True(midLoad.IsLoading);
-        Assert.Equal("Take Your Time...", midLoad.LocationName);
-
-        // Deserialization finishes on Save B (12/9 Shido Safe Room, Lv. 99).
-        harness.SaveDataLoading = 0;
-        harness.FieldMajor = 159;
-        harness.FieldMinor = 51;
-        harness.IsSafeRoom = true;
+        // Case A: Mid-Load-Data fade frame (old field 154_1 still active while new date/level/yen already loaded into RAM)
+        // holds previous state cleanly instead of flashing a hybrid "Kaneshiro's Bank | 12/09 | Lv. 99".
         harness.Month = 12;
         harness.Day = 9;
         harness.Weather = (int)P5RWeather.Clear;
+        harness.Level = 99;
+        harness.Yen = 9305390;
+
+        var fadeFrame = reader.ReadState();
+        Assert.Equal(6, fadeFrame.Month);
+        Assert.Equal(81, fadeFrame.PlayerLevel);
+        Assert.Equal("Kaneshiro's Bank", fadeFrame.PalaceName);
+
+        // Save finishes warping to Save B (159_51 Shido Safe Room): FLD_CHECK_SAVE_DATA_LOAD() becomes 1 and STAYS 1
+        // for the entire stay in 159_51 until the player walks into a new area — must display Shido Safe Room immediately,
+        // NEVER getting stuck on "Take Your Time...".
+        harness.SaveDataLoading = 1;
+        harness.FieldMajor = 159;
+        harness.FieldMinor = 51;
+        harness.IsSafeRoom = true;
 
         var saveB = reader.ReadState();
+        Assert.False(saveB.IsLoading);
         Assert.Equal(12, saveB.Month);
         Assert.Equal(9, saveB.Day);
         Assert.Equal(99, saveB.PlayerLevel);
         Assert.Equal("Shido's Cruiser (Safe Room)", saveB.LocationName);
 
+        // Subsequent polls while still standing in 159_51 with FLD_CHECK_SAVE_DATA_LOAD() == 1 must stay on Shido Safe Room.
+        var stillStandingInLoadedRoom = reader.ReadState();
+        Assert.False(stillStandingInLoadedRoom.IsLoading);
+        Assert.Equal("Shido's Cruiser (Safe Room)", stillStandingInLoadedRoom.LocationName);
+
         // Case B: Fast SSD (<5s) Load between two saves in the EXACT same room (Café Leblanc 3_2, 6/22 -> 11/15) with same level/yen.
+        harness.SaveDataLoading = 0;
         harness.FieldMajor = 3;
         harness.FieldMinor = 2;
         harness.IsSafeRoom = false;
@@ -248,17 +258,145 @@ public class StateReaderFlowTests
 
         harness.Month = 11;
         harness.Day = 15;
+        harness.SaveDataLoading = 1;
         harness.SetSequence(P5RSequenceType.Load);
         harness.SetSequence(P5RSequenceType.Field);
 
         var sameRoomLoaded = reader.ReadState();
+        Assert.False(sameRoomLoaded.IsLoading);
         Assert.Equal(11, sameRoomLoaded.Month);
         Assert.Equal(15, sameRoomLoaded.Day);
+        Assert.Equal("Café Leblanc", sameRoomLoaded.LocationName);
+    }
+
+    [Fact]
+    public void SeamlessPalaceFieldBattle_SequenceStaysField_DetectsBattleAndRestoresAfterFight()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 81,
+            Yen = 12919,
+            FieldMajor = 154,
+            FieldMinor = 2
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader(readYen: true);
+        var config = new Config { HideSpoilers = false, ShowYen = true };
+
+        // 1. Exploring Kaneshiro's Bank - Front Hall.
+        var exploring = reader.ReadState();
+        Assert.Equal("Kaneshiro's Bank - Front Hall", Mod.BuildPresence(exploring, config, SessionStart, null).Details);
+
+        // 2. Seamless Palace trash battle (CALL_FIELDBATTLE): seq stays 4(Field) and field stays 154_2,
+        // while P5R's "battle" task is active in the task list.
+        harness.BattleTaskActive = true;
+        var inFight = reader.ReadState();
+        var fightPresence = Mod.BuildPresence(inFight, config, SessionStart, BattleStart);
+        Assert.True(inFight.IsInBattle);
+        Assert.Equal("In Battle - Kaneshiro's Bank", fightPresence.Details);
+        Assert.Equal("Lv. 81 | Front Hall | ¥12,919", fightPresence.State);
+        Assert.Equal(1, inFight.BattleId);
+
+        // 3. Battle ends: "battle" task disappears, Yen increases.
+        harness.BattleTaskActive = false;
+        harness.Yen = 13515;
+        var afterFight = reader.ReadState();
+        var afterPresence = Mod.BuildPresence(afterFight, config, SessionStart, null);
+        Assert.False(afterFight.IsInBattle);
+        Assert.Equal("Kaneshiro's Bank - Front Hall", afterPresence.Details);
+        Assert.Equal("06/22 (Wed) - After School | Lv. 81 | ¥13,515", afterPresence.State);
+    }
+
+    [Theory]
+    [InlineData(151, 2, 151, 3, "Kamoshida's Castle", "West Building 2F", false)]
+    [InlineData(153, 1, 153, 5, "Madarame's Museum", "Central Garden", false)]
+    [InlineData(155, 2, 155, 3, "Futaba's Pyramid", "Chamber of Guilt", false)]
+    [InlineData(156, 1, 156, 8, "Okumura's Spaceport", "Production Line", false)]
+    [InlineData(157, 4, 157, 15, "Niijima's Casino", "Battle Arena", true)]
+    [InlineData(159, 1, 159, 4, "Shido's Cruiser", "Central Passage", true)]
+    [InlineData(160, 1, 160, 3, "Qliphoth World", "Path to the Grail 2F", true)]
+    [InlineData(161, 1, 161, 4, "Depths of Mementos", "Cavernous Void", true)]
+    [InlineData(162, 2, 162, 5, "Maruki's Laboratory", "Garden of Eden", true)]
+    public void SeamlessFieldBattle_AcrossAllPalaces_UpdatesRoomEvenIfEnteredUnder5SecondsAgo(
+        short startMajor, short startMinor, short fightMajor, short fightMinor,
+        string expectedPalace, string expectedRoom, bool expectedSpoiler)
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 10,
+            Day = 15,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Clear,
+            Level = 75,
+            Yen = 250000,
+            FieldMajor = startMajor,
+            FieldMinor = startMinor
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader(readYen: true);
+        reader.ReadState();
+
+        // Player walks into a new room and immediately engages a seamless FIELDBATTLE (<5s):
+        // must show the NEW room (never overwritten by the previous room's snapshot).
+        harness.FieldMajor = fightMajor;
+        harness.FieldMinor = fightMinor;
+        harness.BattleTaskActive = true;
+
+        var battleState = reader.ReadState();
+        Assert.True(battleState.IsInBattle);
+        Assert.Equal(expectedSpoiler, battleState.IsSpoilerArea);
+
+        var unmasked = Mod.BuildPresence(battleState, new Config { HideSpoilers = false, ShowYen = true }, SessionStart, BattleStart);
+        Assert.Equal($"In Battle - {expectedPalace}", unmasked.Details);
+        Assert.Equal($"Lv. 75 | {expectedRoom} | ¥250,000", unmasked.State);
+
+        var masked = Mod.BuildPresence(battleState, new Config { HideSpoilers = true, ShowYen = true }, SessionStart, BattleStart);
+        Assert.Equal(expectedSpoiler ? "In a Battle" : $"In Battle - {expectedPalace}", masked.Details);
+    }
+
+    [Fact]
+    public void SeamlessFieldBattle_InMementos_KeepsLivePathAndFloorNumber()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 9,
+            Day = 10,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Clear,
+            Level = 55,
+            Yen = 180000,
+            FieldMajor = 193,
+            FieldMinor = 1,
+            MementosFloor = 4
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader(readYen: true);
+        reader.ReadState();
+
+        // Player drives into Path of Kaitul (193_51, Area 9) and hits a Shadow immediately (<5s) in a seamless battle.
+        harness.FieldMajor = 193;
+        harness.FieldMinor = 51;
+        harness.MementosFloor = 9;
+        harness.BattleTaskActive = true;
+
+        var battle = reader.ReadState();
+        var presence = Mod.BuildPresence(battle, new Config { HideSpoilers = false, ShowYen = true }, SessionStart, BattleStart);
+        Assert.True(battle.IsInBattle);
+        Assert.Equal("In Battle - Mementos: Path of Kaitul", presence.Details);
+        Assert.Equal("Lv. 55 | Area 9 | ¥180,000", presence.State);
     }
 
     private sealed class FakeP5RHarness : IP5RLib, ISequencer
     {
         public bool Ready { get; set; } = true;
+        public bool BattleTaskActive { get; set; }
         public short FieldMajor { get; set; }
         public short FieldMinor { get; set; }
         public short PrevMajor { get; set; } = -1;
@@ -297,7 +435,7 @@ public class StateReaderFlowTests
         }
 
         public P5RStateReader CreateReader(bool readWeather = true, bool readLevel = true, bool readYen = false) =>
-            new(this, null, null, NoOpProxy.CreateLogger(), () => false, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000);
+            new(this, null, null, NoOpProxy.CreateLogger(), () => false, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => BattleTaskActive);
     }
 
     public class FlowCallerProxy : DispatchProxy
