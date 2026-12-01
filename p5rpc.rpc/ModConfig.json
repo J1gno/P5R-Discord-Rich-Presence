@@ -2,7 +2,7 @@
   "ModId": "p5rpc.rpc",
   "ModName": "Persona 5 Royal Rich Presence",
   "ModAuthor": "J1gno",
-  "ModVersion": "1.1.1",
+  "ModVersion": "1.0.2",
   "ModDescription": "Adds customizable Discord Rich Presence support to Persona 5 Royal PC.",
   "ModDll": "p5rpc.rpc.dll",
   "ModIcon": "Preview.png",
