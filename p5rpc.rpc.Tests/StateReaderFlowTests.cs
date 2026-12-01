@@ -65,16 +65,20 @@ public class StateReaderFlowTests
         Assert.Equal("Lv. 81 | Front Hall | ¥8,466", battlePresence.State);
         Assert.Equal(1, battleState.BattleId);
 
-        // 4. 1-frame post-battle unload (seq=4 Field, field=-1_-1) before 154_2 reloads:
-        // Must preserve Kaneshiro's Bank - Front Hall rather than flashing "In a Palace Scene".
         harness.IsBoss = false;
         harness.Yen = 12466;
         harness.SetSequence(P5RSequenceType.Field);
 
         var postBattleUnload = reader.ReadState();
         var postUnloadPresence = Mod.BuildPresence(postBattleUnload, config, SessionStart, null);
-        Assert.Equal("Kaneshiro's Bank - Front Hall", postUnloadPresence.Details);
+        Assert.Equal(P5RActivityKind.Event, postBattleUnload.Activity);
+        Assert.Equal("In a Palace Scene", postUnloadPresence.Details);
         Assert.Equal("06/22 (Wed) - After School | Lv. 81 | ¥12,466", postUnloadPresence.State);
+
+        harness.FieldMajor = 154;
+        harness.FieldMinor = 2;
+        var reloadedRoom = reader.ReadState();
+        Assert.Equal("Kaneshiro's Bank - Front Hall", Mod.BuildPresence(reloadedRoom, config, SessionStart, null).Details);
     }
 
     [Fact]
@@ -141,7 +145,8 @@ public class StateReaderFlowTests
         harness.SetSequence(P5RSequenceType.Field);
         var postBattleFrame = reader.ReadState();
         Assert.False(postBattleFrame.IsSafeRoom);
-        Assert.Equal("Shido's Cruiser", Mod.BuildPresence(postBattleFrame, new Config { HideSpoilers = false }, SessionStart, null).Details);
+        Assert.Equal(P5RActivityKind.Event, postBattleFrame.Activity);
+        Assert.Equal("In a Palace Scene", Mod.BuildPresence(postBattleFrame, new Config { HideSpoilers = false }, SessionStart, null).Details);
     }
 
     [Fact]
@@ -393,6 +398,223 @@ public class StateReaderFlowTests
         Assert.Equal("Lv. 55 | Area 9 | ¥180,000", presence.State);
     }
 
+    [Fact]
+    public void MementosCountdownFloors_NormalizeToTruePerPathAreaNumbers()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 9,
+            Day = 10,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Clear,
+            Level = 55,
+            Yen = 180000,
+            FieldMajor = 191,
+            FieldMinor = 51,
+            MementosFloor = 63
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader(readYen: true);
+        var config = new Config { HideSpoilers = false, ShowYen = true };
+
+        var aiyatsbus = reader.ReadState();
+        Assert.Equal(2, aiyatsbus.MementosFloor);
+        Assert.Equal("Mementos: Path of Aiyatsbus - Area 2", Mod.BuildPresence(aiyatsbus, config, SessionStart, null).Details);
+
+        harness.FieldMajor = 194;
+        harness.FieldMinor = 1;
+        harness.MementosFloor = 39;
+        var akzeriyyuth = reader.ReadState();
+        Assert.Equal(1, akzeriyyuth.MementosFloor);
+        Assert.Equal("Mementos: Path of Akzeriyyuth - Area 1", Mod.BuildPresence(akzeriyyuth, config, SessionStart, null).Details);
+
+        harness.FieldMajor = 192;
+        harness.FieldMinor = 1;
+        harness.MementosFloor = 14;
+        var sheriruth = reader.ReadState();
+        Assert.Equal(1, sheriruth.MementosFloor);
+        Assert.Equal("Mementos: Path of Sheriruth - Area 1", Mod.BuildPresence(sheriruth, config, SessionStart, null).Details);
+    }
+
+    [Fact]
+    public void LeavingSafeRoomOrVelvetRoomIntoEvent_NeverFlashesCachedPalaceOnFieldSentinel()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 81,
+            Yen = 8466,
+            FieldMajor = 154,
+            FieldMinor = 1
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader(readYen: true);
+        var config = new Config { HideSpoilers = false };
+
+        Assert.Equal("Kaneshiro's Bank - Bank Entrance", Mod.BuildPresence(reader.ReadState(), config, SessionStart, null).Details);
+
+        harness.FieldMajor = 10;
+        harness.FieldMinor = 3;
+        Assert.Equal("Velvet Room", Mod.BuildPresence(reader.ReadState(), config, SessionStart, null).Details);
+
+        harness.FieldMajor = -1;
+        harness.FieldMinor = -1;
+        var transitionFrame = reader.ReadState();
+        Assert.Equal(P5RActivityKind.Event, transitionFrame.Activity);
+        Assert.Equal("Consulting the Velvet Room", Mod.BuildPresence(transitionFrame, config, SessionStart, null).Details);
+
+        harness.SetSequence(P5RSequenceType.Event);
+        var eventFrame = reader.ReadState();
+        Assert.Equal(P5RActivityKind.Event, eventFrame.Activity);
+        Assert.Equal("Consulting the Velvet Room", Mod.BuildPresence(eventFrame, config, SessionStart, null).Details);
+    }
+
+    [Fact]
+    public void DebugLogging_NormalizesFieldBattleSequenceAndSuppressesDuplicateStateLogs()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 81,
+            Yen = 12919,
+            FieldMajor = 154,
+            FieldMinor = 2
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        var logs = new List<string>();
+        using var reader = harness.CreateReader(readYen: true, debugLogSink: logs);
+
+        reader.ReadState();
+        reader.ReadState();
+        reader.ReadState();
+        Assert.Single(logs.Where(l => l.Contains("Raw state ->")));
+
+        harness.BattleTaskActive = true;
+        var battle = reader.ReadState();
+        reader.ReadState();
+        Assert.Equal(P5RSequenceType.Battle, battle.Sequence);
+        var rawLogs = logs.Where(l => l.Contains("Raw state ->")).ToList();
+        Assert.Equal(2, rawLogs.Count);
+        Assert.Contains("seq=5(Battle)", rawLogs[1]);
+        Assert.DoesNotContain("seq=4(Battle)", rawLogs[1]);
+
+        harness.BattleTaskActive = false;
+        harness.FieldMajor = -1;
+        harness.FieldMinor = -1;
+        harness.SetSequence(P5RSequenceType.Event);
+        reader.ReadState();
+        reader.ReadState();
+        reader.ReadState();
+        Assert.Equal(3, logs.Count(l => l.Contains("Raw state ->")));
+    }
+
+    [Fact]
+    public void PresenceRateLimiter_Enforces15SecondCooldownForPollsAndAllowsImmediateHooks()
+    {
+        var limiter = new Mod.PresenceRateLimiter(TimeSpan.FromSeconds(15));
+        var t0 = new DateTime(2026, 6, 22, 12, 0, 0, DateTimeKind.Utc);
+
+        Assert.True(limiter.TryConsumePush(t0, forceImmediate: false));
+        Assert.False(limiter.HasPendingUpdate);
+
+        Assert.False(limiter.TryConsumePush(t0.AddSeconds(5), forceImmediate: false));
+        Assert.True(limiter.HasPendingUpdate);
+
+        Assert.False(limiter.TryConsumePush(t0.AddSeconds(10), forceImmediate: false));
+        Assert.True(limiter.HasPendingUpdate);
+
+        Assert.True(limiter.TryConsumePush(t0.AddSeconds(15), forceImmediate: false));
+        Assert.False(limiter.HasPendingUpdate);
+
+        Assert.True(limiter.TryConsumePush(t0.AddSeconds(17), forceImmediate: true));
+        Assert.False(limiter.HasPendingUpdate);
+    }
+
+    [Fact]
+    public void SequenceHooks_TriggerImmediatelyOnMovie_DeduplicateRepeats_AndDebounceNoneFlapping()
+    {
+        var now = new DateTime(2026, 6, 22, 12, 0, 0, DateTimeKind.Utc);
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 81,
+            FieldMajor = 3,
+            FieldMinor = 2
+        };
+
+        var logs = new List<string>();
+        var fired = new List<P5RSequenceType>();
+        using var reader = harness.CreateReader(debugLogSink: logs, utcNow: () => now);
+        reader.SequenceTransitionDetected += fired.Add;
+
+        harness.SetSequence(P5RSequenceType.Event);
+        harness.SetSequence(P5RSequenceType.Event);
+        Assert.Single(fired);
+        Assert.Equal(P5RSequenceType.Event, fired[0]);
+        Assert.Single(logs.Where(l => l.Contains("SequenceChanged -> raw=7(Event)")));
+
+        harness.SetSequence(P5RSequenceType.Movie);
+        Assert.Equal(2, fired.Count);
+        Assert.Equal(P5RSequenceType.Movie, fired[1]);
+
+        harness.SetSequence(P5RSequenceType.Field);
+        Assert.Equal(3, fired.Count);
+        harness.SetSequence(P5RSequenceType.None);
+        harness.SetSequence(P5RSequenceType.Field);
+        harness.SetSequence(P5RSequenceType.None);
+        harness.SetSequence(P5RSequenceType.Field);
+        Assert.Equal(3, fired.Count);
+    }
+
+    [Fact]
+    public void TransientCalendar_SuppressedUnder1500MsAndShownOncePersisted()
+    {
+        var now = new DateTime(2026, 6, 22, 12, 0, 0, DateTimeKind.Utc);
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 81,
+            FieldMajor = 3,
+            FieldMinor = 2
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        var fired = new List<P5RSequenceType>();
+        using var reader = harness.CreateReader(utcNow: () => now);
+        reader.SequenceTransitionDetected += fired.Add;
+
+        var initial = reader.ReadState();
+        Assert.Equal("Café Leblanc", initial.LocationName);
+
+        harness.SetSequence(P5RSequenceType.Calendar);
+        Assert.Empty(fired);
+
+        now = now.AddMilliseconds(800);
+        var transientState = reader.ReadState();
+        Assert.Equal("Café Leblanc", transientState.LocationName);
+        Assert.NotEqual(P5RSequenceType.Calendar, transientState.Sequence);
+
+        now = now.AddMilliseconds(800);
+        var persistedState = reader.ReadState();
+        Assert.Equal(P5RSequenceType.Calendar, persistedState.Sequence);
+        Assert.Equal("Turning the Calendar", persistedState.LocationName);
+    }
+
     private sealed class FakeP5RHarness : IP5RLib, ISequencer
     {
         public bool Ready { get; set; } = true;
@@ -434,8 +656,8 @@ public class StateReaderFlowTests
             SequenceChanged?.Invoke(_seqInfo);
         }
 
-        public P5RStateReader CreateReader(bool readWeather = true, bool readLevel = true, bool readYen = false) =>
-            new(this, null, null, NoOpProxy.CreateLogger(), () => false, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => BattleTaskActive);
+        public P5RStateReader CreateReader(bool readWeather = true, bool readLevel = true, bool readYen = false, List<string>? debugLogSink = null, Func<DateTime>? utcNow = null) =>
+            new(this, null, null, debugLogSink != null ? CapturingLoggerProxy.Create(debugLogSink) : NoOpProxy.CreateLogger(), () => debugLogSink != null, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => BattleTaskActive, utcNowOverride: utcNow);
     }
 
     public class FlowCallerProxy : DispatchProxy
@@ -471,6 +693,27 @@ public class StateReaderFlowTests
                 nameof(IFlowCaller.ADD_PC_MONEY) => h.Yen,
                 _ => targetMethod?.ReturnType.IsValueType == true ? Activator.CreateInstance(targetMethod.ReturnType) : null
             };
+        }
+    }
+
+    public class CapturingLoggerProxy : DispatchProxy
+    {
+        private List<string>? _sink;
+
+        public static ILogger Create(List<string> sink)
+        {
+            var proxy = Create<ILogger, CapturingLoggerProxy>();
+            ((CapturingLoggerProxy)(object)proxy)._sink = sink;
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (args is { Length: > 0 } && args[0] is string msg)
+                _sink?.Add(msg);
+            return targetMethod?.ReturnType != typeof(void) && targetMethod?.ReturnType.IsValueType == true
+                ? Activator.CreateInstance(targetMethod.ReturnType)
+                : null;
         }
     }
 

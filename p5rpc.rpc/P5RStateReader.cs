@@ -255,14 +255,19 @@ public sealed class P5RStateReader : IDisposable
     private DateTime _lastCalendarRefreshUtc = DateTime.MinValue;
     private DateTime _lastLevelRefreshUtc = DateTime.MinValue;
 
-    // Atomic flags updated by ISequencer.SequenceChanged / InvalidateCache so sub-5s transitions are never missed.
+    private static readonly TimeSpan CalendarPersistenceThreshold = TimeSpan.FromMilliseconds(1500);
+    private readonly object _hookLock = new();
+    private readonly Func<DateTime> _utcNow;
+    private Timer? _calendarDebounceTimer;
+    private int _lastHookRawSeq = int.MinValue;
+    private P5RSequenceType _lastStableHookSeq = P5RSequenceType.None;
+    private DateTime? _calendarStartedUtc;
     private int _sequenceEpoch;
     private int _lastPolledEpoch = -1;
     private int _pendingSaveReset;
     private int _pendingExitMetaverse;
     private int _battleCounter;
     private int _activeBattleId;
-    private bool _wasInFieldBattle;
     private bool _lastSaveDataLoadFlag;
     private volatile bool _cacheInvalidated = true;
     private bool _hasEnteredGame;
@@ -280,7 +285,8 @@ public sealed class P5RStateReader : IDisposable
         Func<bool>? shouldReadLevel = null,
         Func<bool>? shouldReadYen = null,
         nint? baseAddressOverride = null,
-        Func<bool>? isBattleTaskActiveOverride = null)
+        Func<bool>? isBattleTaskActiveOverride = null,
+        Func<DateTime>? utcNowOverride = null)
     {
         _p5rLib = p5rLib;
         _logger = logger;
@@ -289,6 +295,7 @@ public sealed class P5RStateReader : IDisposable
         _shouldReadLevel = shouldReadLevel ?? (() => true);
         _shouldReadYen = shouldReadYen ?? (() => false);
         _isBattleTaskActiveOverride = isBattleTaskActiveOverride;
+        _utcNow = utcNowOverride ?? (() => DateTime.UtcNow);
 
         if (baseAddressOverride.HasValue)
         {
@@ -353,23 +360,100 @@ public sealed class P5RStateReader : IDisposable
 
     private void OnSequenceChanged(SequenceInfo info)
     {
-        Interlocked.Increment(ref _sequenceEpoch);
+        if (_disposed)
+            return;
+
         int raw = (int)info.CurrentSequence;
         if (!Enum.IsDefined(typeof(P5RSequenceType), raw))
             return;
 
         var seq = (P5RSequenceType)raw;
-        LogDebug($"SequenceChanged -> raw={raw}({seq})");
+        bool shouldInvoke = false;
 
-        if (seq is P5RSequenceType.Load or P5RSequenceType.InitRead or P5RSequenceType.Title or P5RSequenceType.TitleRapid or P5RSequenceType.Boot)
-            Interlocked.Exchange(ref _pendingSaveReset, 1);
-        else if (seq is P5RSequenceType.DungeonResult or P5RSequenceType.Calendar or P5RSequenceType.CalendarReset)
-            Interlocked.Exchange(ref _pendingExitMetaverse, 1);
-        else if (seq == P5RSequenceType.Battle)
-            Interlocked.Increment(ref _battleCounter);
+        lock (_hookLock)
+        {
+            if (raw == _lastHookRawSeq)
+                return;
 
-        if (!_disposed && seq is P5RSequenceType.Battle or P5RSequenceType.Field or P5RSequenceType.Event or P5RSequenceType.DungeonResult or P5RSequenceType.Title)
+            _lastHookRawSeq = raw;
+
+            if (seq == P5RSequenceType.None)
+                return;
+
+            if (seq == P5RSequenceType.Calendar)
+            {
+                if (!_calendarStartedUtc.HasValue)
+                    _calendarStartedUtc = _utcNow();
+                ScheduleCalendarCheckLocked();
+                return;
+            }
+
+            CancelCalendarCheckLocked();
+
+            if (seq == _lastStableHookSeq)
+                return;
+
+            _lastStableHookSeq = seq;
+            Interlocked.Increment(ref _sequenceEpoch);
+            LogDebug($"SequenceChanged -> raw={raw}({seq})");
+
+            if (seq is P5RSequenceType.Load or P5RSequenceType.InitRead or P5RSequenceType.Title or P5RSequenceType.TitleRapid or P5RSequenceType.Boot)
+                Interlocked.Exchange(ref _pendingSaveReset, 1);
+            else if (seq is P5RSequenceType.DungeonResult or P5RSequenceType.CalendarReset)
+                Interlocked.Exchange(ref _pendingExitMetaverse, 1);
+            else if (seq == P5RSequenceType.Battle)
+                Interlocked.Increment(ref _battleCounter);
+
+            shouldInvoke = seq is P5RSequenceType.Battle or P5RSequenceType.Field or P5RSequenceType.Event
+                or P5RSequenceType.EventViewer or P5RSequenceType.Movie or P5RSequenceType.MovieViewer
+                or P5RSequenceType.FieldViewer or P5RSequenceType.DungeonResult or P5RSequenceType.Title
+                or P5RSequenceType.TitleRapid or P5RSequenceType.CalendarReset;
+        }
+
+        if (shouldInvoke && !_disposed)
             SequenceTransitionDetected?.Invoke(seq);
+    }
+
+    private void ScheduleCalendarCheckLocked()
+    {
+        if (_disposed)
+            return;
+
+        if (_calendarDebounceTimer == null)
+            _calendarDebounceTimer = new Timer(OnCalendarDebounceElapsed, null, CalendarPersistenceThreshold, Timeout.InfiniteTimeSpan);
+        else
+            _calendarDebounceTimer.Change(CalendarPersistenceThreshold, Timeout.InfiniteTimeSpan);
+    }
+
+    private void CancelCalendarCheckLocked()
+    {
+        _calendarStartedUtc = null;
+        _calendarDebounceTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    }
+
+    private void OnCalendarDebounceElapsed(object? state)
+    {
+        bool shouldInvoke = false;
+        lock (_hookLock)
+        {
+            if (_disposed || !_calendarStartedUtc.HasValue || _lastHookRawSeq != (int)P5RSequenceType.Calendar)
+                return;
+
+            if ((_utcNow() - _calendarStartedUtc.Value) < CalendarPersistenceThreshold)
+                return;
+
+            if (_lastStableHookSeq == P5RSequenceType.Calendar)
+                return;
+
+            _lastStableHookSeq = P5RSequenceType.Calendar;
+            Interlocked.Increment(ref _sequenceEpoch);
+            Interlocked.Exchange(ref _pendingExitMetaverse, 1);
+            LogDebug($"SequenceChanged -> raw={(int)P5RSequenceType.Calendar}({P5RSequenceType.Calendar})");
+            shouldInvoke = true;
+        }
+
+        if (shouldInvoke && !_disposed)
+            SequenceTransitionDetected?.Invoke(P5RSequenceType.Calendar);
     }
 
     public void InvalidateCache() => _cacheInvalidated = true;
@@ -513,10 +597,31 @@ public sealed class P5RStateReader : IDisposable
 
             if (sequence == P5RSequenceType.None)
             {
-                LogDebug($"Transient/unmapped sequence rawSeq={rawSeq}; preserving last state.");
                 return _hasEnteredGame
                     ? _lastStableState with { IsLoading = true }
                     : P5RGameState.MainMenuDefault;
+            }
+
+            if (sequence == P5RSequenceType.Calendar)
+            {
+                DateTime now = _utcNow();
+                bool persisted;
+                lock (_hookLock)
+                {
+                    _calendarStartedUtc ??= now;
+                    persisted = (now - _calendarStartedUtc.Value) >= CalendarPersistenceThreshold;
+                }
+
+                if (!persisted)
+                    return _hasEnteredGame ? _lastStableState : P5RGameState.MainMenuDefault;
+            }
+            else
+            {
+                lock (_hookLock)
+                {
+                    if (_calendarStartedUtc.HasValue)
+                        CancelCalendarCheckLocked();
+                }
             }
 
             // Never invoke native FlowCaller functions during load, init, calendar, or dungeon-result transitions
@@ -629,20 +734,21 @@ public sealed class P5RStateReader : IDisposable
             int currentEpoch = Volatile.Read(ref _sequenceEpoch);
             bool epochChanged = currentEpoch != _lastPolledEpoch;
 
-            // Seamless Palace encounters (CALL_FIELDBATTLE) keep Sequence = 4(Field) while spawning P5R's "battle" task.
-            bool inFieldBattle = sequence == P5RSequenceType.Field && IsBattleTaskActive();
-            bool fieldBattleChanged = inFieldBattle != _wasInFieldBattle;
-            _wasInFieldBattle = inFieldBattle;
-            if (inFieldBattle)
+            bool inBattle = sequence == P5RSequenceType.Battle || (sequence == P5RSequenceType.Field && IsBattleTaskActive());
+            if (inBattle)
+            {
                 sequence = P5RSequenceType.Battle;
+                rawSeq = (int)P5RSequenceType.Battle;
+            }
 
-            bool seqChanged = forceRefresh || epochChanged || fieldBattleChanged || sequence != _lastPolledSequence;
+            bool seqChanged = forceRefresh || epochChanged || sequence != _lastPolledSequence;
             DateTime nowUtc = DateTime.UtcNow;
 
             if (sequence == P5RSequenceType.Battle && seqChanged)
             {
                 int observedCount = Volatile.Read(ref _battleCounter);
-                _activeBattleId = (!inFieldBattle && observedCount > _activeBattleId) ? observedCount : (_activeBattleId + 1);
+                if (_lastPolledSequence != P5RSequenceType.Battle || observedCount > _activeBattleId)
+                    _activeBattleId = observedCount > _activeBattleId ? observedCount : (_activeBattleId + 1);
             }
 
             // While staying inside the exact same Battle with no config/epoch change, state never changes — 0 FlowCaller calls.
@@ -677,7 +783,7 @@ public sealed class P5RStateReader : IDisposable
             bool inEvent = sequence is P5RSequenceType.Event or P5RSequenceType.EventViewer;
             var (fieldMajor, fieldMinor, isSafeRoomFlag, mementosFloor) = (_p5rLib != null && inEvent && _hasEnteredGame && !seqChanged)
                 ? ((short)-1, (short)-1, false, 0)
-                : ReadFieldState(sequence, seqChanged, inFieldBattle);
+                : ReadFieldState(sequence, seqChanged);
 
             // P5R clears FLD_GET_MAJOR/MINOR to -1_-1 during Battle; when dungeon room context is missing or still points to a
             // Safe Room (entered hallway <5s before combat), consult FLD_GET_PREV_MAJOR/MINOR once on Battle entry.
@@ -737,7 +843,9 @@ public sealed class P5RStateReader : IDisposable
                 }
             }
 
-            bool fieldChanged = fieldMajor != _lastFieldMajor || fieldMinor != _lastFieldMinor;
+            bool fieldChanged = fieldMajor >= 0
+                ? (fieldMajor != _lastFieldMajor || fieldMinor != _lastFieldMinor)
+                : (_lastStableState.FieldMajor >= 0);
 
             // Read player stats BEFORE calendar so an unannounced save-load jump in Level/Yen also forces a calendar refresh.
             var (level, yen, statsJumped) = ReadPlayerDataCached(sequence, seqChanged, fieldChanged, nowUtc);
@@ -786,67 +894,24 @@ public sealed class P5RStateReader : IDisposable
 
             var isStoryBoss = ReadIsStoryBoss(sequence, seqChanged, !_lastDungeonSnapshot.HasValue);
 
+            var previousState = _lastStableState;
+            bool isLiveField = fieldMajor > 0 && fieldMajor < 200;
+
             _lastPolledSequence = sequence;
             _lastPolledEpoch = currentEpoch;
-            if ((sequence != P5RSequenceType.Battle || inFieldBattle) && fieldMajor >= 0)
+            if (fieldMajor >= 0 && (sequence != P5RSequenceType.Battle || isLiveField))
             {
                 _lastFieldMajor = fieldMajor;
                 _lastFieldMinor = fieldMinor;
             }
 
-            if (seqChanged || fieldChanged || level != _lastStableState.PlayerLevel || yen != _lastStableState.Yen ||
-                isSafeRoomFlag != _lastStableState.IsSafeRoom || mementosFloor != _lastStableState.MementosFloor)
-            {
-                LogDebug($"Raw state -> seq={rawSeq}({sequence}), field={fieldMajor}_{fieldMinor}, date={month}/{day}, time={timeOfDay}, weather={weather}, lv={level}, yen={yen}, safe={isSafeRoomFlag}, floor={mementosFloor}");
-            }
+            P5RGameState currentState;
 
             if (!_hasEnteredGame && fieldMajor <= 0 && fieldMinor <= 0 && month == 0)
             {
-                _lastStableState = P5RGameState.MainMenuDefault with { Sequence = sequence };
-                return _lastStableState;
+                currentState = P5RGameState.MainMenuDefault with { Sequence = sequence };
             }
-
-            // Transient -1_-1 during seq=4(Field) inside a Palace/Mementos (e.g. room transition or post-battle unload frame)
-            // must preserve the active dungeon rather than flashing a Story Event label.
-            if (_p5rLib != null && sequence == P5RSequenceType.Field && fieldMajor < 0 && fieldMinor < 0 && _lastDungeonSnapshot.HasValue)
-            {
-                var d = _lastDungeonSnapshot.Value;
-                var preservedDungeon = new P5RGameState
-                {
-                    IsReady = true,
-                    IsLoading = false,
-                    Sequence = sequence,
-                    Activity = d.IsSafeRoom ? P5RActivityKind.SafeRoom : (d.IsInPalace ? P5RActivityKind.Palace : P5RActivityKind.Mementos),
-                    Month = month > 0 ? month : _lastStableState.Month,
-                    Day = day > 0 ? day : _lastStableState.Day,
-                    Date = date ?? _lastStableState.Date,
-                    DayOfWeek = dayOfWeek ?? _lastStableState.DayOfWeek,
-                    TimeOfDay = timeOfDay != P5RTimeOfDay.Unknown ? timeOfDay : _lastStableState.TimeOfDay,
-                    IsThirdSemester = month > 0 ? isThirdSemester : _lastStableState.IsThirdSemester,
-                    Weather = weather != P5RWeather.Unknown ? weather : _lastStableState.Weather,
-                    FieldMajor = d.FieldMajor,
-                    FieldMinor = d.FieldMinor,
-                    LocationName = d.IsSafeRoom && d.IsInPalace ? $"{d.PalaceName} (Safe Room)" : d.LocationName,
-                    PalaceName = d.PalaceName,
-                    FloorName = d.FloorName,
-                    MementosFloor = d.MementosFloor,
-                    IsSafeRoom = d.IsSafeRoom,
-                    IsInPalace = d.IsInPalace,
-                    IsInMementos = d.IsInMementos,
-                    IsInBattle = false,
-                    IsMetaverseContext = true,
-                    HasPlayerStats = _hasPlayerStatsCache,
-                    IsSpoilerArea = d.IsSpoilerArea || isThirdSemester,
-                    LargeImageKey = "p5r_logo",
-                    PlayerLevel = level,
-                    Yen = yen
-                };
-                _lastStableState = preservedDungeon;
-                return preservedDungeon;
-            }
-
-            // Story Events / cutscenes / day transitions (field = -1_-1).
-            if (_p5rLib != null && fieldMajor < 0 && fieldMinor < 0 && sequence != P5RSequenceType.Battle)
+            else if (_p5rLib != null && fieldMajor < 0 && fieldMinor < 0 && sequence != P5RSequenceType.Battle)
             {
                 var effectiveTime = timeOfDay != P5RTimeOfDay.Unknown ? timeOfDay : _lastStableState.TimeOfDay;
                 var effectiveDow = dayOfWeek ?? _lastStableState.DayOfWeek;
@@ -854,7 +919,7 @@ public sealed class P5RStateReader : IDisposable
                 bool effectiveThirdSem = month > 0 ? isThirdSemester : _lastStableState.IsThirdSemester;
                 bool inMetaEvent = _lastFieldContext is LastFieldContext.Palace or LastFieldContext.Mementos or LastFieldContext.VelvetRoom;
 
-                var eventState = new P5RGameState
+                currentState = new P5RGameState
                 {
                     IsReady = true,
                     IsLoading = false,
@@ -879,101 +944,103 @@ public sealed class P5RStateReader : IDisposable
                     PlayerLevel = level,
                     Yen = yen
                 };
-                _lastStableState = eventState;
-                return eventState;
             }
-
-            if (fieldMajor > 0 || month > 0)
-                _hasEnteredGame = true;
-
-            // Battle with sentinel (-1_-1) or Dummy Battlefield (0_100): inherit from _lastDungeonSnapshot (survives pre-boss cutscenes).
-            if (sequence == P5RSequenceType.Battle && (fieldMajor < 0 || (fieldMajor == 0 && fieldMinor == 100)))
+            else
             {
-                var battleState = BuildInheritedBattleState(
-                    _lastStableState, sequence, month, day, date, dayOfWeek, timeOfDay, weather,
-                    isThirdSemester, isStoryBoss, level, yen, _lastDungeonSnapshot, _lastFieldContext, _activeBattleId, _hasPlayerStatsCache);
-                _lastStableState = battleState;
-                return battleState;
-            }
+                if (fieldMajor > 0 || month > 0)
+                    _hasEnteredGame = true;
 
-            var fieldInfo = ResolveFieldInfo(
-                fieldMajor, fieldMinor, sequence, isSafeRoomFlag, mementosFloor, isStoryBoss, isThirdSemester, _lastFieldContext, timeOfDay, dayOfWeek);
-
-            // Only merge _lastDungeonSnapshot when Battle loaded a generic battlefield (250..295);
-            // seamless field battles (150..195) already report the exact live room/path directly.
-            if (sequence == P5RSequenceType.Battle && fieldMajor >= 250 && _lastDungeonSnapshot.HasValue &&
-                ((fieldInfo.IsInPalace && _lastDungeonSnapshot.Value.IsInPalace) ||
-                 (fieldInfo.IsInMementos && _lastDungeonSnapshot.Value.IsInMementos)))
-            {
-                var snap = _lastDungeonSnapshot.Value;
-                string keptFloor = snap.IsSafeRoom ? string.Empty : snap.FloorName;
-                string keptPalace = !string.IsNullOrWhiteSpace(snap.PalaceName) ? snap.PalaceName : fieldInfo.PalaceName;
-                string keptLoc = snap.IsInMementos ? snap.LocationName : keptPalace;
-                fieldInfo = fieldInfo with
+                if (sequence == P5RSequenceType.Battle && (fieldMajor < 0 || (fieldMajor == 0 && fieldMinor == 100)))
                 {
-                    LocationName = keptLoc,
-                    PalaceName = keptPalace,
-                    FloorName = string.IsNullOrWhiteSpace(keptFloor) ? fieldInfo.FloorName : keptFloor,
-                    IsSpoiler = fieldInfo.IsSpoiler || snap.IsSpoilerArea
-                };
+                    currentState = BuildInheritedBattleState(
+                        _lastStableState, sequence, month, day, date, dayOfWeek, timeOfDay, weather,
+                        isThirdSemester, isStoryBoss, level, yen, _lastDungeonSnapshot, _lastFieldContext, _activeBattleId, _hasPlayerStatsCache);
+                }
+                else
+                {
+                    var fieldInfo = ResolveFieldInfo(
+                        fieldMajor, fieldMinor, sequence, isSafeRoomFlag, mementosFloor, isStoryBoss, isThirdSemester, _lastFieldContext, timeOfDay, dayOfWeek);
+
+                    if (sequence == P5RSequenceType.Battle && fieldMajor >= 250 && _lastDungeonSnapshot.HasValue &&
+                        ((fieldInfo.IsInPalace && _lastDungeonSnapshot.Value.IsInPalace) ||
+                         (fieldInfo.IsInMementos && _lastDungeonSnapshot.Value.IsInMementos)))
+                    {
+                        var snap = _lastDungeonSnapshot.Value;
+                        string keptFloor = snap.IsSafeRoom ? string.Empty : snap.FloorName;
+                        string keptPalace = !string.IsNullOrWhiteSpace(snap.PalaceName) ? snap.PalaceName : fieldInfo.PalaceName;
+                        string keptLoc = snap.IsInMementos ? snap.LocationName : keptPalace;
+                        fieldInfo = fieldInfo with
+                        {
+                            LocationName = keptLoc,
+                            PalaceName = keptPalace,
+                            FloorName = string.IsNullOrWhiteSpace(keptFloor) ? fieldInfo.FloorName : keptFloor,
+                            IsSpoiler = fieldInfo.IsSpoiler || snap.IsSpoilerArea
+                        };
+                    }
+
+                    if (fieldMajor > 0 && (sequence != P5RSequenceType.Battle || isLiveField))
+                    {
+                        _lastFieldContext = fieldInfo.Activity == P5RActivityKind.VelvetRoom
+                            ? LastFieldContext.VelvetRoom
+                            : fieldInfo.IsInPalace
+                                ? LastFieldContext.Palace
+                                : fieldInfo.IsInMementos
+                                    ? LastFieldContext.Mementos
+                                    : (fieldMajor == 3 && fieldMinor is 2 or 3 or 102)
+                                        ? LastFieldContext.Leblanc
+                                        : LastFieldContext.Overworld;
+
+                        UpdateDungeonSnapshotFromResolved(fieldMajor, fieldMinor, fieldInfo, mementosFloor);
+                    }
+
+                    bool isMeta = fieldInfo.IsInPalace || fieldInfo.IsInMementos ||
+                                  fieldInfo.Activity is P5RActivityKind.VelvetRoom or P5RActivityKind.Battle;
+
+                    currentState = new P5RGameState
+                    {
+                        IsReady = _p5rLib != null || _sequenceStructPtrAddr != 0 || _fieldStateAddr != 0 || _calendarStateAddr != 0,
+                        IsLoading = false,
+                        Sequence = sequence,
+                        Activity = fieldInfo.Activity,
+                        Month = month,
+                        Day = day,
+                        Date = date,
+                        DayOfWeek = dayOfWeek,
+                        TimeOfDay = timeOfDay,
+                        IsThirdSemester = isThirdSemester,
+                        Weather = weather,
+                        FieldMajor = fieldMajor,
+                        FieldMinor = fieldMinor,
+                        LocationName = fieldInfo.LocationName,
+                        PalaceName = fieldInfo.PalaceName,
+                        FloorName = fieldInfo.FloorName,
+                        MementosFloor = mementosFloor,
+                        IsVelvetRoom = fieldInfo.Activity == P5RActivityKind.VelvetRoom,
+                        IsSafeRoom = fieldInfo.Activity == P5RActivityKind.SafeRoom,
+                        IsInPalace = fieldInfo.IsInPalace,
+                        IsInMementos = fieldInfo.IsInMementos,
+                        IsInBattle = sequence == P5RSequenceType.Battle,
+                        IsStoryBoss = isStoryBoss,
+                        IsMetaverseContext = isMeta,
+                        HasPlayerStats = _hasPlayerStatsCache,
+                        BattleId = sequence == P5RSequenceType.Battle ? _activeBattleId : 0,
+                        EventMajor = eventMajor,
+                        EventMinor = eventMinor,
+                        IsSpoilerArea = fieldInfo.IsSpoiler,
+                        LargeImageKey = fieldInfo.LargeImageKey,
+                        PlayerLevel = level,
+                        Yen = yen
+                    };
+                }
             }
 
-            if (fieldMajor > 0 && (sequence != P5RSequenceType.Battle || inFieldBattle))
+            if (currentState != previousState)
             {
-                _lastFieldContext = fieldInfo.Activity == P5RActivityKind.VelvetRoom
-                    ? LastFieldContext.VelvetRoom
-                    : fieldInfo.IsInPalace
-                        ? LastFieldContext.Palace
-                        : fieldInfo.IsInMementos
-                            ? LastFieldContext.Mementos
-                            : (fieldMajor == 3 && fieldMinor is 2 or 3 or 102)
-                                ? LastFieldContext.Leblanc
-                                : LastFieldContext.Overworld;
-
-                UpdateDungeonSnapshotFromResolved(fieldMajor, fieldMinor, fieldInfo, mementosFloor);
+                LogDebug($"Raw state -> seq={rawSeq}({sequence}), field={fieldMajor}_{fieldMinor}, date={month}/{day}, time={timeOfDay}, weather={weather}, lv={level}, yen={yen}, safe={isSafeRoomFlag}, floor={mementosFloor}");
             }
 
-            bool isMeta = fieldInfo.IsInPalace || fieldInfo.IsInMementos ||
-                          fieldInfo.Activity is P5RActivityKind.VelvetRoom or P5RActivityKind.Battle;
-
-            var snapshot = new P5RGameState
-            {
-                IsReady = _p5rLib != null || _sequenceStructPtrAddr != 0 || _fieldStateAddr != 0 || _calendarStateAddr != 0,
-                IsLoading = false,
-                Sequence = sequence,
-                Activity = fieldInfo.Activity,
-                Month = month,
-                Day = day,
-                Date = date,
-                DayOfWeek = dayOfWeek,
-                TimeOfDay = timeOfDay,
-                IsThirdSemester = isThirdSemester,
-                Weather = weather,
-                FieldMajor = fieldMajor,
-                FieldMinor = fieldMinor,
-                LocationName = fieldInfo.LocationName,
-                PalaceName = fieldInfo.PalaceName,
-                FloorName = fieldInfo.FloorName,
-                MementosFloor = mementosFloor,
-                IsVelvetRoom = fieldInfo.Activity == P5RActivityKind.VelvetRoom,
-                IsSafeRoom = fieldInfo.Activity == P5RActivityKind.SafeRoom,
-                IsInPalace = fieldInfo.IsInPalace,
-                IsInMementos = fieldInfo.IsInMementos,
-                IsInBattle = sequence == P5RSequenceType.Battle,
-                IsStoryBoss = isStoryBoss,
-                IsMetaverseContext = isMeta,
-                HasPlayerStats = _hasPlayerStatsCache,
-                BattleId = sequence == P5RSequenceType.Battle ? _activeBattleId : 0,
-                EventMajor = eventMajor,
-                EventMinor = eventMinor,
-                IsSpoilerArea = fieldInfo.IsSpoiler,
-                LargeImageKey = fieldInfo.LargeImageKey,
-                PlayerLevel = level,
-                Yen = yen
-            };
-
-            _lastStableState = snapshot;
-            return snapshot;
+            _lastStableState = currentState;
+            return currentState;
         }
         catch (Exception ex)
         {
@@ -1029,7 +1096,6 @@ public sealed class P5RStateReader : IDisposable
         _lastPolledSequence = sequence;
         _lastBattleIsBoss = false;
         _activeBattleId = 0;
-        _wasInFieldBattle = false;
         _lastSaveDataLoadFlag = false;
         ClearSaveDependentCaches();
     }
@@ -1239,7 +1305,7 @@ public sealed class P5RStateReader : IDisposable
         return (month, day, date, dow, timeOfDay, weather, isThirdSemester);
     }
 
-    private (short FieldMajor, short FieldMinor, bool IsSafeRoom, int MementosFloor) ReadFieldState(P5RSequenceType sequence, bool seqChanged, bool inFieldBattle = false)
+    private (short FieldMajor, short FieldMinor, bool IsSafeRoom, int MementosFloor) ReadFieldState(P5RSequenceType sequence, bool seqChanged)
     {
         short major = 0, minor = 0;
         byte safeRoomFlag = 0;
@@ -1255,15 +1321,16 @@ public sealed class P5RStateReader : IDisposable
 
             bool fieldChanged = major != _lastFieldMajor || minor != _lastFieldMinor;
 
-            if (major >= 150 && major <= 195 && (sequence != P5RSequenceType.Battle || inFieldBattle))
+            if (major >= 150 && major <= 195)
             {
+                bool isBattle = sequence == P5RSequenceType.Battle;
                 if (major is >= 190 and <= 195)
                 {
-                    floor = SafeFlowCall(() => _p5rLib.FlowCaller.FLD_GET_DNG_LEVEL(), 0);
-                    floor = floor is >= 1 and <= 99 ? floor : 0;
+                    int rawFloor = SafeFlowCall(() => _p5rLib.FlowCaller.FLD_GET_DNG_LEVEL(), 0);
+                    floor = NormalizeMementosFloor(major, minor, rawFloor);
                     bool floorChanged = floor != _lastMementosFloor;
                     bool knownRest = minor is 15 or 65;
-                    bool isSafe = !inFieldBattle && (knownRest || ((fieldChanged || seqChanged || floorChanged)
+                    bool isSafe = !isBattle && (knownRest || ((fieldChanged || seqChanged || floorChanged)
                         ? SafeFlowCall(() => _p5rLib.FlowCaller.FLD_CHECK_SAFE_ROOM(), 0) != 0
                         : _lastSafeRoomFlag));
                     _lastSafeRoomFlag = isSafe;
@@ -1272,7 +1339,7 @@ public sealed class P5RStateReader : IDisposable
                 }
 
                 bool knownPalaceSafeRoom = major is >= 151 and <= 162 && minor is >= 51 and <= 59;
-                bool palaceSafe = !inFieldBattle && (knownPalaceSafeRoom || ((fieldChanged || seqChanged)
+                bool palaceSafe = !isBattle && (knownPalaceSafeRoom || ((fieldChanged || seqChanged)
                     ? SafeFlowCall(() => _p5rLib.FlowCaller.FLD_CHECK_SAFE_ROOM(), 0) != 0
                     : _lastSafeRoomFlag));
                 _lastSafeRoomFlag = palaceSafe;
@@ -1302,7 +1369,8 @@ public sealed class P5RStateReader : IDisposable
         if (major < 0 || minor < 0)
             return (0, 0, false, 0);
 
-        return (major, minor, safeRoomFlag != 0, floor is >= 1 and <= 99 ? floor : 0);
+        int normalizedFloor = major is >= 190 and <= 195 ? NormalizeMementosFloor(major, minor, floor) : 0;
+        return (major, minor, safeRoomFlag != 0, normalizedFloor);
     }
 
     private (int Level, int Yen, bool StatsJumped) ReadPlayerDataCached(P5RSequenceType sequence, bool seqChanged, bool fieldChanged, DateTime nowUtc)
@@ -1600,18 +1668,71 @@ public sealed class P5RStateReader : IDisposable
             LargeImageKey: overworldKey);
     }
 
+    internal static int NormalizeMementosFloor(short major, short minor, int rawFloor)
+    {
+        if (rawFloor <= 0)
+            return 0;
+
+        if (major == 195)
+        {
+            if (rawFloor is >= 1 and <= 16)
+                return rawFloor;
+            if (rawFloor is >= 67 and <= 82)
+                return rawFloor - 66;
+            return 0;
+        }
+
+        var (countdownTop, maxFloor) = (major, minor) switch
+        {
+            (191, < 50) => (66, 2),
+            (191, >= 51) => (64, 7),
+            (193, < 51) => (57, 8),
+            (193, >= 51) => (49, 10),
+            (194, < 51) => (39, 12),
+            (194, >= 51) => (27, 13),
+            (192, < 51) => (14, 14),
+            _ => (0, 0)
+        };
+
+        if (maxFloor == 0)
+            return 0;
+
+        int countdownBottom = countdownTop - maxFloor + 1;
+        if (rawFloor >= countdownBottom && rawFloor <= countdownTop)
+            return countdownTop - rawFloor + 1;
+
+        if (rawFloor >= 1 && rawFloor <= maxFloor)
+            return rawFloor;
+
+        return 0;
+    }
+
+    private static int GetMementosMaxFloor(short major, short minor) => (major, minor) switch
+    {
+        (191, < 50) => 2,
+        (191, >= 51) => 7,
+        (193, < 51) => 8,
+        (193, >= 51) => 10,
+        (194, < 51) => 12,
+        (194, >= 51) => 13,
+        (192, < 51) => 14,
+        (195, _) => 16,
+        _ => 0
+    };
+
     private static string ResolveMementosFloorName(short major, short minor, int mementosFloor, bool isRestArea)
     {
-        if (major == 190 && mementosFloor == 0)
+        int validFloor = mementosFloor > 0 && mementosFloor <= GetMementosMaxFloor(major, minor) ? mementosFloor : 0;
+        if (major == 190 && validFloor == 0)
             return "Entrance";
         if (major == 192 && minor >= 62)
             return "Final Area";
         if ((major == 195 && minor == 11) || (major == 295 && minor == 10))
             return "Cognitive Control Room";
         if (isRestArea)
-            return mementosFloor > 0 ? $"Area {mementosFloor} (Rest Area)" : "Rest Area";
-        if (mementosFloor > 0)
-            return $"Area {mementosFloor}";
+            return validFloor > 0 ? $"Area {validFloor} (Rest Area)" : "Rest Area";
+        if (validFloor > 0)
+            return $"Area {validFloor}";
         if (minor is 11 or 61)
             return "Path End";
         if (minor is 21 or 25 or 71 or 73)
@@ -2084,6 +2205,11 @@ public sealed class P5RStateReader : IDisposable
             return;
 
         _disposed = true;
+        lock (_hookLock)
+        {
+            _calendarDebounceTimer?.Dispose();
+            _calendarDebounceTimer = null;
+        }
         if (_p5rLib != null)
             _p5rLib.Sequencer.SequenceChanged -= OnSequenceChanged;
     }

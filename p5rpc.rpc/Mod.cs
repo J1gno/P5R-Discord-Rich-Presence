@@ -19,6 +19,7 @@ public sealed class Mod : ModBase
     private const int MinIntervalSeconds = 1;
     private const int MaxIntervalSeconds = 60;
     private const int ReconnectDelaySeconds = 30;
+    private const int PresenceCooldownSeconds = 15;
     private const int DiscordMaxUtf8Bytes = 128;
 
     private const string HiddenLocationText = "Exploring Tokyo";
@@ -41,6 +42,8 @@ public sealed class Mod : ModBase
     private DateTime? _battleStartUtc;
     private int _lastBattleId;
     private int _pollInFlight;
+    private int _immediatePollRequested;
+    private readonly PresenceRateLimiter _rateLimiter = new(TimeSpan.FromSeconds(PresenceCooldownSeconds));
     private DateTime _nextReconnectAttemptUtc = DateTime.MinValue;
     private string _lastPresenceFingerprint = string.Empty;
     private P5RGameState? _lastRenderedState;
@@ -89,14 +92,13 @@ public sealed class Mod : ModBase
 
     private void OnSequenceTransitionDetected(P5RSequenceType sequence)
     {
-        // Trigger a quick ~300ms poll on major sequence transitions (Battle, Field, Load -> Field)
-        // so fast battles and in-game save loads appear immediately instead of waiting up to UpdateIntervalSeconds.
+        Interlocked.Exchange(ref _immediatePollRequested, 1);
         lock (_syncLock)
         {
             if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                 return;
 
-            _pollTimer?.Change(300, GetPollingIntervalMs(_configuration));
+            _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
         }
     }
 
@@ -140,10 +142,8 @@ public sealed class Mod : ModBase
             _lastRenderedConfig = null;
             _stateReader.InvalidateCache();
 
-            // Re-render immediately from cached state while inside _syncLock so ConfigurationUpdated never
-            // blocks on p5rpc.lib's MainLoop if P5R's window is paused; the next timer tick refreshes FlowCaller data.
             if (!_isSuspended && cachedState != null)
-                ApplyPresenceLocked(cachedState);
+                ApplyPresenceLocked(cachedState, forceImmediate: true);
             else if (!_isSuspended)
                 _pollTimer?.Change(0, newIntervalMs);
         }
@@ -151,13 +151,13 @@ public sealed class Mod : ModBase
 
     private void OnPollTick(object? state)
     {
-        // Guard polling with a non-blocking atomic flag and read P5R state OUTSIDE _syncLock so a stalled
-        // game MainLoop inside p5rpc.lib FlowCaller can never deadlock ConfigurationUpdated, Suspend, or Unload.
         if (Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0)
             return;
 
         try
         {
+            bool forceImmediate = Interlocked.Exchange(ref _immediatePollRequested, 0) != 0;
+
             lock (_syncLock)
             {
                 if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
@@ -180,7 +180,7 @@ public sealed class Mod : ModBase
                 if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                     return;
 
-                ApplyPresenceLocked(gameState);
+                ApplyPresenceLocked(gameState, forceImmediate);
             }
         }
         catch (Exception ex)
@@ -190,6 +190,14 @@ public sealed class Mod : ModBase
         finally
         {
             Interlocked.Exchange(ref _pollInFlight, 0);
+            if (Volatile.Read(ref _immediatePollRequested) != 0)
+            {
+                lock (_syncLock)
+                {
+                    if (!_isDisposed && !_isSuspended && _configuration.EnableRpc)
+                        _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
+                }
+            }
         }
     }
 
@@ -235,6 +243,7 @@ public sealed class Mod : ModBase
             _lastPresenceFingerprint = string.Empty;
             _lastRenderedState = null;
             _lastRenderedConfig = null;
+            _rateLimiter.Reset();
             return true;
         }
         catch (Exception ex)
@@ -269,7 +278,7 @@ public sealed class Mod : ModBase
         }
     }
 
-    private void ApplyPresenceLocked(P5RGameState gameState)
+    private void ApplyPresenceLocked(P5RGameState gameState, bool forceImmediate = false)
     {
         if (_discordClient == null || _discordClient.IsDisposed)
             return;
@@ -288,10 +297,10 @@ public sealed class Mod : ModBase
             _lastBattleId = 0;
         }
 
-        // Skip template rendering and allocations entirely when state and config are unchanged.
         if (!string.IsNullOrEmpty(_lastPresenceFingerprint) &&
             ReferenceEquals(_configuration, _lastRenderedConfig) &&
-            gameState == _lastRenderedState)
+            gameState == _lastRenderedState &&
+            !_rateLimiter.HasPendingUpdate)
         {
             return;
         }
@@ -303,11 +312,49 @@ public sealed class Mod : ModBase
         _lastRenderedConfig = _configuration;
 
         if (fingerprint == _lastPresenceFingerprint)
+        {
+            _rateLimiter.ClearPending();
+            return;
+        }
+
+        if (!_rateLimiter.TryConsumePush(DateTime.UtcNow, forceImmediate))
             return;
 
         _discordClient.SetPresence(presence);
         _lastPresenceFingerprint = fingerprint;
         LogDebug($"Updated presence -> Details='{presence.Details}', State='{presence.State}', Large='{presence.Assets?.LargeImageKey}'");
+    }
+
+    internal sealed class PresenceRateLimiter
+    {
+        private readonly TimeSpan _cooldown;
+        private DateTime _lastPushUtc = DateTime.MinValue;
+        private bool _hasPending;
+
+        public PresenceRateLimiter(TimeSpan cooldown) => _cooldown = cooldown;
+
+        public bool HasPendingUpdate => _hasPending;
+
+        public bool TryConsumePush(DateTime nowUtc, bool forceImmediate)
+        {
+            if (!forceImmediate && _lastPushUtc != DateTime.MinValue && (nowUtc - _lastPushUtc) < _cooldown)
+            {
+                _hasPending = true;
+                return false;
+            }
+
+            _lastPushUtc = nowUtc;
+            _hasPending = false;
+            return true;
+        }
+
+        public void ClearPending() => _hasPending = false;
+
+        public void Reset()
+        {
+            _lastPushUtc = DateTime.MinValue;
+            _hasPending = false;
+        }
     }
 
     internal static RichPresence BuildPresence(

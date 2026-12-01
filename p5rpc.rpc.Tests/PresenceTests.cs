@@ -391,13 +391,13 @@ public class PresenceTests
     [InlineData(190, 1, "Mementos", "Entrance", P5RActivityKind.Mementos, false, false, 0)]
     [InlineData(191, 1, "Mementos: Path of Qimranut", "Area 1", P5RActivityKind.Mementos, false, false, 1)]
     [InlineData(191, 51, "Mementos: Path of Aiyatsbus", "Area 4", P5RActivityKind.Mementos, false, false, 4)]
-    [InlineData(192, 1, "Mementos: Path of Sheriruth", "Area 52", P5RActivityKind.Mementos, true, false, 52)]
+    [InlineData(192, 1, "Mementos: Path of Sheriruth", "Area 12", P5RActivityKind.Mementos, true, false, 12)]
     [InlineData(192, 61, "Mementos: Path of Iweleth", "Path End", P5RActivityKind.Mementos, true, false, 0)]
     [InlineData(192, 62, "Mementos: Hall of the Grail", "Final Area", P5RActivityKind.Mementos, true, false, 0)]
     [InlineData(193, 15, "Mementos: Path of Chemdah", "Area 5 (Rest Area)", P5RActivityKind.SafeRoom, false, true, 5)]
     [InlineData(193, 51, "Mementos: Path of Kaitul", "", P5RActivityKind.Mementos, false, false, 0)]
-    [InlineData(194, 1, "Mementos: Path of Akzeriyyuth", "Area 32", P5RActivityKind.Mementos, false, false, 32)]
-    [InlineData(194, 51, "Mementos: Path of Adyeshach", "Area 45", P5RActivityKind.Mementos, false, false, 45)]
+    [InlineData(194, 1, "Mementos: Path of Akzeriyyuth", "Area 8", P5RActivityKind.Mementos, false, false, 8)]
+    [InlineData(194, 51, "Mementos: Path of Adyeshach", "Area 9", P5RActivityKind.Mementos, false, false, 9)]
     [InlineData(195, 11, "Mementos: Path of Da'at", "Cognitive Control Room", P5RActivityKind.Mementos, true, false, 16)]
     public void ResolveFieldInfo_LateGamePalacesSafeRoomsAndMementos_ResolveAccurately(
         short major, short minor, string expectedLocation, string expectedFloor,
@@ -411,6 +411,32 @@ public class PresenceTests
         Assert.Equal(expectedLocation, resolved.LocationName);
         Assert.Equal(expectedFloor, resolved.FloorName);
         Assert.Equal(expectedSpoiler, resolved.IsSpoiler);
+    }
+
+    [Theory]
+    [InlineData(191, 1, 66, 1)]
+    [InlineData(191, 1, 65, 2)]
+    [InlineData(191, 51, 64, 1)]
+    [InlineData(191, 51, 63, 2)]
+    [InlineData(191, 51, 58, 7)]
+    [InlineData(193, 1, 57, 1)]
+    [InlineData(193, 1, 50, 8)]
+    [InlineData(193, 51, 49, 1)]
+    [InlineData(193, 51, 40, 10)]
+    [InlineData(194, 1, 39, 1)]
+    [InlineData(194, 1, 28, 12)]
+    [InlineData(194, 51, 27, 1)]
+    [InlineData(194, 51, 15, 13)]
+    [InlineData(192, 1, 14, 1)]
+    [InlineData(192, 1, 1, 14)]
+    [InlineData(195, 1, 12, 12)]
+    [InlineData(195, 1, 70, 4)]
+    [InlineData(191, 51, 99, 0)]
+    [InlineData(194, 1, 63, 0)]
+    public void NormalizeMementosFloor_ResolvesCountdownAndBoundsPerPath(
+        short major, short minor, int rawFloor, int expectedFloor)
+    {
+        Assert.Equal(expectedFloor, P5RStateReader.NormalizeMementosFloor(major, minor, rawFloor));
     }
 
     [Fact]
