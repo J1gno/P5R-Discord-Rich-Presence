@@ -915,6 +915,15 @@ public sealed class P5RStateReader : IDisposable
             {
                 var effectiveTime = timeOfDay != P5RTimeOfDay.Unknown ? timeOfDay : _lastStableState.TimeOfDay;
                 var effectiveDow = dayOfWeek ?? _lastStableState.DayOfWeek;
+                bool leftMetaverseToEvening = _lastFieldContext is LastFieldContext.Palace or LastFieldContext.Mementos
+                    && effectiveTime is P5RTimeOfDay.Evening or P5RTimeOfDay.LateNight
+                    && _lastStableState.TimeOfDay != P5RTimeOfDay.Evening;
+                if (dateJumped || effectiveTime is P5RTimeOfDay.EarlyMorning or P5RTimeOfDay.Morning or P5RTimeOfDay.Lunchtime || leftMetaverseToEvening)
+                {
+                    _lastFieldContext = LastFieldContext.Overworld;
+                    _lastDungeonSnapshot = null;
+                }
+
                 var eventLabel = ResolveEventLabel(effectiveTime, effectiveDow, _lastFieldContext);
                 bool effectiveThirdSem = month > 0 ? isThirdSemester : _lastStableState.IsThirdSemester;
                 bool inMetaEvent = _lastFieldContext is LastFieldContext.Palace or LastFieldContext.Mementos or LastFieldContext.VelvetRoom;
@@ -935,8 +944,6 @@ public sealed class P5RStateReader : IDisposable
                     FieldMajor = fieldMajor,
                     FieldMinor = fieldMinor,
                     LocationName = eventLabel,
-                    EventMajor = eventMajor,
-                    EventMinor = eventMinor,
                     IsMetaverseContext = inMetaEvent,
                     HasPlayerStats = _hasPlayerStatsCache,
                     IsSpoilerArea = effectiveThirdSem || (_lastDungeonSnapshot?.IsSpoilerArea ?? false),
@@ -959,7 +966,7 @@ public sealed class P5RStateReader : IDisposable
                 else
                 {
                     var fieldInfo = ResolveFieldInfo(
-                        fieldMajor, fieldMinor, sequence, isSafeRoomFlag, mementosFloor, isStoryBoss, isThirdSemester, _lastFieldContext, timeOfDay, dayOfWeek);
+                        fieldMajor, fieldMinor, sequence, isSafeRoomFlag, mementosFloor, isStoryBoss, isThirdSemester, _lastFieldContext, timeOfDay, dayOfWeek, month, day);
 
                     if (sequence == P5RSequenceType.Battle && fieldMajor >= 250 && _lastDungeonSnapshot.HasValue &&
                         ((fieldInfo.IsInPalace && _lastDungeonSnapshot.Value.IsInPalace) ||
@@ -1024,8 +1031,6 @@ public sealed class P5RStateReader : IDisposable
                         IsMetaverseContext = isMeta,
                         HasPlayerStats = _hasPlayerStatsCache,
                         BattleId = sequence == P5RSequenceType.Battle ? _activeBattleId : 0,
-                        EventMajor = eventMajor,
-                        EventMinor = eventMinor,
                         IsSpoilerArea = fieldInfo.IsSpoiler,
                         LargeImageKey = fieldInfo.LargeImageKey,
                         PlayerLevel = level,
@@ -1549,9 +1554,10 @@ public sealed class P5RStateReader : IDisposable
         bool isThirdSemester,
         LastFieldContext lastContext = LastFieldContext.None,
         P5RTimeOfDay timeOfDay = P5RTimeOfDay.Unknown,
-        DayOfWeek? dayOfWeek = null)
+        DayOfWeek? dayOfWeek = null,
+        int month = 0,
+        int day = 0)
     {
-        // Velvet Room: f010_003 (standard), f010_103 / f010_130 / f160_010 (endgame), f200_010 / f260_013 / f260_014 (battles).
         if ((major == 10 && minor is 3 or 103 or 130) ||
             (major == 160 && minor == 10) ||
             (major == 200 && minor == 10) ||
@@ -1570,8 +1576,8 @@ public sealed class P5RStateReader : IDisposable
                 LargeImageKey: velvetBattle ? "battle" : "velvet_room");
         }
 
-        // Palace dungeons (f150-f162), Palace setpieces (f050-f062), and Palace battlefields (f250-f262).
-        if (TryGetPalaceInfo(major, out var palaceName, out var palaceImageKey, out var palaceIsSpoiler, out var isSetpieceOrBattlefield))
+        bool isMarukiRevealed = isThirdSemester && !(month == 1 && day is > 0 and <= 2);
+        if (TryGetPalaceInfo(major, isMarukiRevealed, out var palaceName, out var palaceImageKey, out var palaceIsSpoiler, out var isSetpieceOrBattlefield))
         {
             bool isSafeRoom = sequence != P5RSequenceType.Battle && !isSetpieceOrBattlefield && (isSafeRoomFlag || minor is >= 51 and <= 59);
             var activity = sequence == P5RSequenceType.Battle || major >= 250
@@ -1743,7 +1749,7 @@ public sealed class P5RStateReader : IDisposable
     // Verified against P5R dataR.cpk/Field (Amicitia):
     // 150 Prologue Casino, 151-152 Kamoshida, 153 Madarame, 154 Kaneshiro, 155 Futaba, 156 Okumura,
     // 157 Niijima, 158-159 Shido, 160 Qliphoth World, 161 Depths of Mementos, 162 Maruki (+ 50-62 setpieces, 250-262 battlefields).
-    private static bool TryGetPalaceInfo(short major, out string name, out string imageKey, out bool isSpoiler, out bool isSetpieceOrBattlefield)
+    private static bool TryGetPalaceInfo(short major, bool isMarukiRevealed, out string name, out string imageKey, out bool isSpoiler, out bool isSetpieceOrBattlefield)
     {
         isSetpieceOrBattlefield = major is (>= 50 and <= 62) or (>= 250 and <= 262);
         int normalized = major switch
@@ -1808,8 +1814,8 @@ public sealed class P5RStateReader : IDisposable
                 isSpoiler = true;
                 return true;
             case 162:
-                name = "Maruki's Laboratory";
-                imageKey = "palace_maruki";
+                name = isMarukiRevealed ? "Maruki's Laboratory" : "???'s Palace";
+                imageKey = isMarukiRevealed ? "palace_maruki" : "p5r_logo";
                 isSpoiler = true;
                 return true;
             default:

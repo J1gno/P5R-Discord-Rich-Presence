@@ -385,7 +385,8 @@ public class PresenceTests
     [InlineData(160, 2, "Qliphoth World", "Path to the Grail 1F", P5RActivityKind.Palace, true, false, 0)]
     [InlineData(160, 10, "Velvet Room", "", P5RActivityKind.VelvetRoom, true, false, 0)]
     [InlineData(161, 1, "Depths of Mementos", "Entrance", P5RActivityKind.Palace, true, false, 0)]
-    [InlineData(162, 51, "Maruki's Laboratory (Safe Room)", "Safe Room", P5RActivityKind.SafeRoom, true, false, 0)]
+    [InlineData(162, 1, "???'s Palace", "Entrance", P5RActivityKind.Palace, true, false, 0)]
+    [InlineData(162, 2, "???'s Palace", "Entrance Hall", P5RActivityKind.Palace, true, false, 0)]
     [InlineData(59, 131, "Shido's Cruiser", "Story Area", P5RActivityKind.Palace, true, false, 0)]
     [InlineData(254, 10, "Kaneshiro's Bank", "Center Vault", P5RActivityKind.Battle, false, false, 0)]
     [InlineData(190, 1, "Mementos", "Entrance", P5RActivityKind.Mementos, false, false, 0)]
@@ -437,6 +438,49 @@ public class PresenceTests
         short major, short minor, int rawFloor, int expectedFloor)
     {
         Assert.Equal(expectedFloor, P5RStateReader.NormalizeMementosFloor(major, minor, rawFloor));
+    }
+
+    [Fact]
+    public void ResolveFieldInfo_OdaibaPalace_HidesMarukiNameUntilThirdSemesterReveal()
+    {
+        var oct = P5RStateReader.ResolveFieldInfo(162, 1, P5RSequenceType.Field, false, 0, false, isThirdSemester: false, month: 10, day: 3);
+        Assert.Equal("???'s Palace", oct.LocationName);
+        Assert.Equal("Entrance", oct.FloorName);
+        Assert.True(oct.IsSpoiler);
+
+        var jan2 = P5RStateReader.ResolveFieldInfo(162, 2, P5RSequenceType.Field, false, 0, false, isThirdSemester: true, month: 1, day: 2);
+        Assert.Equal("???'s Palace", jan2.LocationName);
+
+        var jan9 = P5RStateReader.ResolveFieldInfo(162, 51, P5RSequenceType.Field, true, 0, false, isThirdSemester: true, month: 1, day: 9);
+        Assert.Equal("Maruki's Laboratory (Safe Room)", jan9.LocationName);
+        Assert.Equal(P5RActivityKind.SafeRoom, jan9.Activity);
+        Assert.True(jan9.IsSpoiler);
+    }
+
+    [Fact]
+    public void Config_DisplayOrders_PlaceAdvancedCategoryAtVeryBottom()
+    {
+        var ordered = typeof(Config).GetProperties()
+            .Select(p => (
+                Category: p.GetCustomAttributes(typeof(System.ComponentModel.CategoryAttribute), false)
+                    .OfType<System.ComponentModel.CategoryAttribute>().FirstOrDefault()?.Category,
+                Order: p.GetCustomAttributes(typeof(System.ComponentModel.DataAnnotations.DisplayAttribute), false)
+                    .OfType<System.ComponentModel.DataAnnotations.DisplayAttribute>().FirstOrDefault()?.GetOrder()))
+            .Where(x => x.Category != null)
+            .ToList();
+
+        Assert.All(ordered, x => Assert.True(x.Order.HasValue));
+        Assert.Equal(ordered.Count, ordered.Select(x => x.Order!.Value).Distinct().Count());
+
+        var categoryOrder = ordered
+            .OrderBy(x => x.Order!.Value)
+            .Select(x => x.Category!)
+            .Distinct()
+            .ToList();
+
+        Assert.Equal(
+            new[] { "1. Simple Settings", "2. What to Show on Discord", "3. Advanced (Optional)" },
+            categoryOrder);
     }
 
     [Fact]

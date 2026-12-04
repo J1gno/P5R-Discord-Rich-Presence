@@ -326,7 +326,7 @@ public class StateReaderFlowTests
     [InlineData(159, 1, 159, 4, "Shido's Cruiser", "Central Passage", true)]
     [InlineData(160, 1, 160, 3, "Qliphoth World", "Path to the Grail 2F", true)]
     [InlineData(161, 1, 161, 4, "Depths of Mementos", "Cavernous Void", true)]
-    [InlineData(162, 2, 162, 5, "Maruki's Laboratory", "Garden of Eden", true)]
+    [InlineData(162, 2, 162, 5, "???'s Palace", "Garden of Eden", true)]
     public void SeamlessFieldBattle_AcrossAllPalaces_UpdatesRoomEvenIfEnteredUnder5SecondsAgo(
         short startMajor, short startMinor, short fightMajor, short fightMinor,
         string expectedPalace, string expectedRoom, bool expectedSpoiler)
@@ -613,6 +613,62 @@ public class StateReaderFlowTests
         var persistedState = reader.ReadState();
         Assert.Equal(P5RSequenceType.Calendar, persistedState.Sequence);
         Assert.Equal("Turning the Calendar", persistedState.LocationName);
+    }
+
+    [Fact]
+    public void OctoberMysteryPalaceAndPostPalaceOrNextDayEvents_ResolveAccuratelyWithoutDuplicateLogs()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 10,
+            Day = 2,
+            Time = (int)P5RTimeOfDay.Evening,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 53,
+            FieldMajor = 3,
+            FieldMinor = 2
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        var logs = new List<string>();
+        using var reader = harness.CreateReader(debugLogSink: logs);
+        var unmasked = new Config { HideSpoilers = false };
+
+        Assert.Equal("Café Leblanc", Mod.BuildPresence(reader.ReadState(), unmasked, SessionStart, null).Details);
+
+        harness.FieldMajor = -1;
+        harness.FieldMinor = -1;
+        harness.Month = 10;
+        harness.Day = 3;
+        harness.Time = (int)P5RTimeOfDay.Afternoon;
+        harness.Weather = (int)P5RWeather.Clear;
+        harness.SetSequence(P5RSequenceType.Event, eventMajor: 100, eventMinor: 1);
+        var afternoonEvent = reader.ReadState();
+        Assert.Equal("In a Story Scene", Mod.BuildPresence(afternoonEvent, unmasked, SessionStart, null).Details);
+
+        int rawLogsBefore = logs.Count(l => l.Contains("Raw state ->"));
+        harness.SetSequence(P5RSequenceType.Event, eventMajor: 100, eventMinor: 2);
+        reader.ReadState();
+        Assert.Equal(rawLogsBefore, logs.Count(l => l.Contains("Raw state ->")));
+
+        harness.Time = (int)P5RTimeOfDay.AfterSchool;
+        harness.FieldMajor = 162;
+        harness.FieldMinor = 1;
+        harness.SetSequence(P5RSequenceType.Field);
+        var octPalace = reader.ReadState();
+        Assert.Equal("???'s Palace - Entrance", Mod.BuildPresence(octPalace, unmasked, SessionStart, null).Details);
+
+        harness.FieldMajor = -1;
+        harness.FieldMinor = -1;
+        harness.SetSequence(P5RSequenceType.Battle);
+        var octBattle = reader.ReadState();
+        Assert.Equal("In Battle - ???'s Palace", Mod.BuildPresence(octBattle, unmasked, SessionStart, BattleStart).Details);
+
+        harness.Time = (int)P5RTimeOfDay.Evening;
+        harness.SetSequence(P5RSequenceType.Event);
+        var eveningAfterPalace = reader.ReadState();
+        Assert.False(eveningAfterPalace.IsMetaverseContext);
+        Assert.Equal("In a Story Scene", Mod.BuildPresence(eveningAfterPalace, unmasked, SessionStart, null).Details);
     }
 
     private sealed class FakeP5RHarness : IP5RLib, ISequencer

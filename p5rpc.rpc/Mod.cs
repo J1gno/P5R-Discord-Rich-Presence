@@ -43,6 +43,7 @@ public sealed class Mod : ModBase
     private int _lastBattleId;
     private int _pollInFlight;
     private int _immediatePollRequested;
+    private int _awaitingFieldLoadRetries;
     private readonly PresenceRateLimiter _rateLimiter = new(TimeSpan.FromSeconds(PresenceCooldownSeconds));
     private DateTime _nextReconnectAttemptUtc = DateTime.MinValue;
     private string _lastPresenceFingerprint = string.Empty;
@@ -98,7 +99,9 @@ public sealed class Mod : ModBase
             if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                 return;
 
-            _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
+            _awaitingFieldLoadRetries = sequence == P5RSequenceType.Field ? 3 : 0;
+            int delayMs = sequence == P5RSequenceType.Field ? 400 : 0;
+            _pollTimer?.Change(delayMs, GetPollingIntervalMs(_configuration));
         }
     }
 
@@ -179,6 +182,23 @@ public sealed class Mod : ModBase
             {
                 if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                     return;
+
+                if (gameState.Sequence == P5RSequenceType.Field && gameState.FieldMajor < 0 && _awaitingFieldLoadRetries > 0)
+                {
+                    _awaitingFieldLoadRetries--;
+                    _pollTimer?.Change(1000, GetPollingIntervalMs(_configuration));
+                    return;
+                }
+
+                if (gameState.Sequence == P5RSequenceType.Field && gameState.FieldMajor > 0 && _awaitingFieldLoadRetries > 0)
+                {
+                    _awaitingFieldLoadRetries = 0;
+                    forceImmediate = true;
+                }
+                else if (gameState.Sequence != P5RSequenceType.Field)
+                {
+                    _awaitingFieldLoadRetries = 0;
+                }
 
                 ApplyPresenceLocked(gameState, forceImmediate);
             }
