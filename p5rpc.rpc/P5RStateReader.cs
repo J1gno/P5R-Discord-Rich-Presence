@@ -734,7 +734,13 @@ public sealed class P5RStateReader : IDisposable
             int currentEpoch = Volatile.Read(ref _sequenceEpoch);
             bool epochChanged = currentEpoch != _lastPolledEpoch;
 
-            bool inBattle = sequence == P5RSequenceType.Battle || (sequence == P5RSequenceType.Field && IsBattleTaskActive());
+            bool mayHaveFieldBattle = sequence == P5RSequenceType.Field &&
+                (_lastFieldContext is LastFieldContext.Palace or LastFieldContext.Mementos or LastFieldContext.None
+                 || _lastStableState.IsInBattle
+                 || forceRefresh
+                 || epochChanged
+                 || sequence != _lastPolledSequence);
+            bool inBattle = sequence == P5RSequenceType.Battle || (mayHaveFieldBattle && IsBattleTaskActive());
             if (inBattle)
             {
                 sequence = P5RSequenceType.Battle;

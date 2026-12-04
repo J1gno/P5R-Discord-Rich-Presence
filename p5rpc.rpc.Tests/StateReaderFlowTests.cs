@@ -671,10 +671,44 @@ public class StateReaderFlowTests
         Assert.Equal("In a Story Scene", Mod.BuildPresence(eveningAfterPalace, unmasked, SessionStart, null).Details);
     }
 
+    [Fact]
+    public void OverworldSteadyPolls_SkipBattleTaskListScan()
+    {
+        int battleTaskChecks = 0;
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 53,
+            FieldMajor = 3,
+            FieldMinor = 2,
+            OnBattleTaskCheck = () => battleTaskChecks++
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader();
+        reader.ReadState();
+        int checksAfterInitial = battleTaskChecks;
+
+        reader.ReadState();
+        reader.ReadState();
+        Assert.Equal(checksAfterInitial, battleTaskChecks);
+
+        harness.FieldMajor = 154;
+        harness.FieldMinor = 2;
+        reader.ReadState();
+        int checksAfterEnteringPalace = battleTaskChecks;
+        reader.ReadState();
+        Assert.True(battleTaskChecks > checksAfterEnteringPalace);
+    }
+
     private sealed class FakeP5RHarness : IP5RLib, ISequencer
     {
         public bool Ready { get; set; } = true;
         public bool BattleTaskActive { get; set; }
+        public Action? OnBattleTaskCheck { get; set; }
         public short FieldMajor { get; set; }
         public short FieldMinor { get; set; }
         public short PrevMajor { get; set; } = -1;
@@ -713,7 +747,7 @@ public class StateReaderFlowTests
         }
 
         public P5RStateReader CreateReader(bool readWeather = true, bool readLevel = true, bool readYen = false, List<string>? debugLogSink = null, Func<DateTime>? utcNow = null) =>
-            new(this, null, null, debugLogSink != null ? CapturingLoggerProxy.Create(debugLogSink) : NoOpProxy.CreateLogger(), () => debugLogSink != null, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => BattleTaskActive, utcNowOverride: utcNow);
+            new(this, null, null, debugLogSink != null ? CapturingLoggerProxy.Create(debugLogSink) : NoOpProxy.CreateLogger(), () => debugLogSink != null, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => { OnBattleTaskCheck?.Invoke(); return BattleTaskActive; }, utcNowOverride: utcNow);
     }
 
     public class FlowCallerProxy : DispatchProxy

@@ -44,6 +44,8 @@ public sealed class Mod : ModBase
     private int _pollInFlight;
     private int _immediatePollRequested;
     private int _awaitingFieldLoadRetries;
+    private int _pendingHookDelayMs;
+    private int _hookDispatchQueued;
     private readonly PresenceRateLimiter _rateLimiter = new(TimeSpan.FromSeconds(PresenceCooldownSeconds));
     private DateTime _nextReconnectAttemptUtc = DateTime.MinValue;
     private string _lastPresenceFingerprint = string.Empty;
@@ -94,13 +96,21 @@ public sealed class Mod : ModBase
     private void OnSequenceTransitionDetected(P5RSequenceType sequence)
     {
         Interlocked.Exchange(ref _immediatePollRequested, 1);
+        Interlocked.Exchange(ref _awaitingFieldLoadRetries, sequence == P5RSequenceType.Field ? 3 : 0);
+        Interlocked.Exchange(ref _pendingHookDelayMs, sequence == P5RSequenceType.Field ? 400 : 0);
+        if (Interlocked.CompareExchange(ref _hookDispatchQueued, 1, 0) == 0)
+            ThreadPool.UnsafeQueueUserWorkItem(static s => ((Mod)s!).DispatchHookPoll(), this);
+    }
+
+    private void DispatchHookPoll()
+    {
+        Interlocked.Exchange(ref _hookDispatchQueued, 0);
+        int delayMs = Volatile.Read(ref _pendingHookDelayMs);
         lock (_syncLock)
         {
             if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                 return;
 
-            _awaitingFieldLoadRetries = sequence == P5RSequenceType.Field ? 3 : 0;
-            int delayMs = sequence == P5RSequenceType.Field ? 400 : 0;
             _pollTimer?.Change(delayMs, GetPollingIntervalMs(_configuration));
         }
     }
@@ -183,21 +193,22 @@ public sealed class Mod : ModBase
                 if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
                     return;
 
-                if (gameState.Sequence == P5RSequenceType.Field && gameState.FieldMajor < 0 && _awaitingFieldLoadRetries > 0)
+                int pendingRetries = Volatile.Read(ref _awaitingFieldLoadRetries);
+                if (gameState.Sequence == P5RSequenceType.Field && gameState.FieldMajor < 0 && pendingRetries > 0)
                 {
-                    _awaitingFieldLoadRetries--;
+                    Interlocked.Decrement(ref _awaitingFieldLoadRetries);
                     _pollTimer?.Change(1000, GetPollingIntervalMs(_configuration));
                     return;
                 }
 
-                if (gameState.Sequence == P5RSequenceType.Field && gameState.FieldMajor > 0 && _awaitingFieldLoadRetries > 0)
+                if (gameState.Sequence == P5RSequenceType.Field && gameState.FieldMajor > 0 && pendingRetries > 0)
                 {
-                    _awaitingFieldLoadRetries = 0;
+                    Interlocked.Exchange(ref _awaitingFieldLoadRetries, 0);
                     forceImmediate = true;
                 }
                 else if (gameState.Sequence != P5RSequenceType.Field)
                 {
-                    _awaitingFieldLoadRetries = 0;
+                    Interlocked.Exchange(ref _awaitingFieldLoadRetries, 0);
                 }
 
                 ApplyPresenceLocked(gameState, forceImmediate);
