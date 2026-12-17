@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using static p5rpc.lib.interfaces.Sequence;
 
 namespace p5rpc.rpc;
@@ -106,6 +107,9 @@ public sealed record P5RGameState
     public string LargeImageKey { get; init; } = "p5r_logo";
     public int PlayerLevel { get; init; }
     public int Yen { get; init; }
+    public string ProtagonistName { get; init; } = string.Empty;
+    public string ProtagonistFirstName { get; init; } = string.Empty;
+    public string ProtagonistLastName { get; init; } = string.Empty;
 
     public static P5RGameState MainMenuDefault { get; } = new()
     {
@@ -184,6 +188,22 @@ public sealed class P5RStateReader : IDisposable
         public const int TaskNodeNamePtrOffset = 0x18;
         public const int TaskNodeList1NextOffset = 0x80;
         public const int TaskNodeList2NextOffset = 0x70;
+
+        public const string ProtagonistNameScanId = "P5R_ProtagonistName";
+        public const string ProtagonistNamePattern = "48 83 EC 28 BA 28 00 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 83 F8 02 48 8D 05 ?? ?? ?? ?? 72 07 48 8D 05 ?? ?? ?? ?? 48 83 C4 28 C3";
+        public const int ProtagonistNameLeaOffset = 9;
+        public const int ProtagonistNameRipDispOffset = 3;
+        public const int ProtagonistNameInstructionLength = 7;
+        public const int ProtagonistLastNameRelativeOffset = -0x28;
+        public const int ProtagonistFirstNameLength = 20;
+        public const int ProtagonistLastNameLength = 20;
+        public const int ProtagonistFullNameLength = 40;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Size = 80)]
+    private unsafe struct ProtagonistNameBuffer80
+    {
+        public fixed byte Bytes[80];
     }
 
     [StructLayout(LayoutKind.Sequential, Size = 7)]
@@ -227,6 +247,7 @@ public sealed class P5RStateReader : IDisposable
     private readonly Func<bool> _shouldReadLevel;
     private readonly Func<bool> _shouldReadYen;
     private readonly Func<bool>? _isBattleTaskActiveOverride;
+    private readonly Func<(string FullName, string FirstName, string LastName)>? _protagonistNameOverride;
     private readonly nint _baseAddress;
     private readonly nint _processHandle;
 
@@ -237,6 +258,7 @@ public sealed class P5RStateReader : IDisposable
     private nint _battleStateAddr;
     private nint _taskList1PtrAddr;
     private nint _taskList2PtrAddr;
+    private nint _protagonistFullNameAddr;
 
     private P5RGameState _lastStableState = P5RGameState.MainMenuDefault;
     private LastFieldContext _lastFieldContext = LastFieldContext.None;
@@ -269,6 +291,7 @@ public sealed class P5RStateReader : IDisposable
     private int _battleCounter;
     private int _activeBattleId;
     private bool _lastSaveDataLoadFlag;
+    private bool _heldSaveFadeFrame;
     private volatile bool _cacheInvalidated = true;
     private bool _hasEnteredGame;
     private volatile bool _disposed;
@@ -286,7 +309,8 @@ public sealed class P5RStateReader : IDisposable
         Func<bool>? shouldReadYen = null,
         nint? baseAddressOverride = null,
         Func<bool>? isBattleTaskActiveOverride = null,
-        Func<DateTime>? utcNowOverride = null)
+        Func<DateTime>? utcNowOverride = null,
+        Func<(string FullName, string FirstName, string LastName)>? protagonistNameOverride = null)
     {
         _p5rLib = p5rLib;
         _logger = logger;
@@ -295,6 +319,7 @@ public sealed class P5RStateReader : IDisposable
         _shouldReadLevel = shouldReadLevel ?? (() => true);
         _shouldReadYen = shouldReadYen ?? (() => false);
         _isBattleTaskActiveOverride = isBattleTaskActiveOverride;
+        _protagonistNameOverride = protagonistNameOverride;
         _utcNow = utcNowOverride ?? (() => DateTime.UtcNow);
 
         if (baseAddressOverride.HasValue)
@@ -314,9 +339,8 @@ public sealed class P5RStateReader : IDisposable
             return;
         }
 
-        // Always scan P5R's task list pointer (even when p5rpc.lib is loaded) so seamless Palace FIELDBATTLE
-        // encounters — where Sequence stays 4(Field) — are detected accurately via the active "battle" task.
         RegisterTaskListScan(startupScanner, sharedScans);
+        RegisterProtagonistNameScan(startupScanner, sharedScans);
 
         if (_p5rLib != null)
         {
@@ -486,6 +510,123 @@ public sealed class P5RStateReader : IDisposable
             if (result.Found)
                 HandleMatch(_baseAddress + result.Offset);
         });
+    }
+
+    private void RegisterProtagonistNameScan(IStartupScanner? startupScanner, ISharedScans? sharedScans)
+    {
+        void HandleMatch(nint matchAddress)
+        {
+            if (matchAddress == 0)
+                return;
+
+            if (TryResolveRipRelative(
+                matchAddress + Signatures.ProtagonistNameLeaOffset,
+                Signatures.ProtagonistNameRipDispOffset,
+                Signatures.ProtagonistNameInstructionLength,
+                out var fullNameAddr))
+            {
+                _protagonistFullNameAddr = fullNameAddr;
+                LogDebug($"Resolved {Signatures.ProtagonistNameScanId} -> fullName=0x{_protagonistFullNameAddr:X}");
+            }
+        }
+
+        if (sharedScans != null)
+        {
+            sharedScans.CreateListener(Signatures.ProtagonistNameScanId, HandleMatch);
+            sharedScans.AddScan(Signatures.ProtagonistNameScanId, Signatures.ProtagonistNamePattern);
+            return;
+        }
+
+        startupScanner?.AddMainModuleScan(Signatures.ProtagonistNamePattern, result =>
+        {
+            if (result.Found)
+                HandleMatch(_baseAddress + result.Offset);
+        });
+    }
+
+    private unsafe (string FullName, string FirstName, string LastName) ReadProtagonistName()
+    {
+        if (_protagonistNameOverride != null)
+        {
+            var ov = _protagonistNameOverride();
+            string full = string.IsNullOrWhiteSpace(ov.FullName)
+                ? $"{ov.FirstName?.Trim()} {ov.LastName?.Trim()}".Trim()
+                : ov.FullName.Trim();
+            return (full, ov.FirstName?.Trim() ?? string.Empty, ov.LastName?.Trim() ?? string.Empty);
+        }
+
+        nint fullAddr = _protagonistFullNameAddr;
+        if (fullAddr == 0 || !TryRead<ProtagonistNameBuffer80>(fullAddr + Signatures.ProtagonistLastNameRelativeOffset, out var buf))
+            return (string.Empty, string.Empty, string.Empty);
+
+        var span = MemoryMarshal.CreateReadOnlySpan(ref buf.Bytes[0], 80);
+        string lastName = DecodeP5RName(span[..Signatures.ProtagonistLastNameLength]);
+        string firstName = DecodeP5RName(span.Slice(Signatures.ProtagonistLastNameLength, Signatures.ProtagonistFirstNameLength));
+        string fullName = DecodeP5RName(span.Slice(Signatures.ProtagonistLastNameLength + Signatures.ProtagonistFirstNameLength, Signatures.ProtagonistFullNameLength));
+
+        if (string.IsNullOrWhiteSpace(fullName))
+            fullName = $"{firstName} {lastName}".Trim();
+
+        if (fullName.Length < 2 && string.IsNullOrEmpty(firstName) && string.IsNullOrEmpty(lastName))
+            return (string.Empty, string.Empty, string.Empty);
+
+        return (fullName, firstName, lastName);
+    }
+
+    private const string AtlusEfigsBlock83 = "‚ƒ„†‡‰Š‹ŒŽ•–—˜™š›œžŸ\u00A0¡¢£¤¥¦§©ª«¬\u00AD®¯²³µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉ";
+    private const string AtlusEfigsBlock84 = "ÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ";
+
+    internal static string DecodeP5RName(ReadOnlySpan<byte> raw)
+    {
+        int nullIdx = raw.IndexOf((byte)0);
+        if (nullIdx >= 0)
+            raw = raw[..nullIdx];
+
+        if (raw.IsEmpty)
+            return string.Empty;
+
+        var sb = new StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            byte b = raw[i];
+            if (b is >= 0x20 and <= 0x7E)
+            {
+                sb.Append((char)b);
+                continue;
+            }
+
+            if (b == 0x80 && i + 1 < raw.Length && raw[i + 1] is >= 0x81 and <= 0xDE)
+            {
+                sb.Append((char)(raw[i + 1] - 0x60));
+                i++;
+                continue;
+            }
+
+            if (b is 0x83 or 0x84 && i + 1 < raw.Length)
+            {
+                ushort code = (ushort)((b << 8) | raw[i + 1]);
+                if (code is >= 0x83C6 and <= 0x83FF)
+                {
+                    sb.Append(AtlusEfigsBlock83[code - 0x83C6]);
+                    i++;
+                    continue;
+                }
+                if (code is >= 0x8480 and <= 0x84B3)
+                {
+                    sb.Append(AtlusEfigsBlock84[code - 0x8480]);
+                    i++;
+                    continue;
+                }
+            }
+
+            if (b >= 0xC2 && Rune.DecodeFromUtf8(raw[i..], out var rune, out int consumed) == System.Buffers.OperationStatus.Done && consumed > 1)
+            {
+                sb.Append(rune);
+                i += consumed - 1;
+            }
+        }
+
+        return sb.ToString().Trim();
     }
 
     private bool IsBattleTaskActive()
@@ -804,7 +945,8 @@ public sealed class P5RStateReader : IDisposable
                         var prevResolved = ResolveFieldInfo(
                             prevMajor, prevMinor, P5RSequenceType.Field,
                             isSafeRoomFlag: false, mementosFloor: _lastDungeonSnapshot?.MementosFloor ?? 0,
-                            isStoryBoss: false, isThirdSemester: _lastStableState.IsThirdSemester);
+                            isStoryBoss: false, isThirdSemester: _lastStableState.IsThirdSemester,
+                            month: _lastStableState.Month, day: _lastStableState.Day);
 
                         if (prevResolved.Activity != P5RActivityKind.SafeRoom)
                         {
@@ -817,7 +959,8 @@ public sealed class P5RStateReader : IDisposable
                                 prevResolved = ResolveFieldInfo(
                                     prevMajor, prevMinor, P5RSequenceType.Field,
                                     isSafeRoomFlag: false, mementosFloor: 0,
-                                    isStoryBoss: false, isThirdSemester: _lastStableState.IsThirdSemester);
+                                    isStoryBoss: false, isThirdSemester: _lastStableState.IsThirdSemester,
+                                    month: _lastStableState.Month, day: _lastStableState.Day);
                             }
                             UpdateDungeonSnapshotFromResolved(prevMajor, prevMinor, prevResolved, inheritedFloor);
                         }
@@ -835,7 +978,7 @@ public sealed class P5RStateReader : IDisposable
                 short prevMinor = (short)SafeFlowCall(() => _p5rLib.FlowCaller.FLD_GET_PREV_MINOR(), -1);
                 if (prevMajor > 0)
                 {
-                    var prevInfo = ResolveFieldInfo(prevMajor, prevMinor, P5RSequenceType.Field, false, 0, false, _lastStableState.IsThirdSemester);
+                    var prevInfo = ResolveFieldInfo(prevMajor, prevMinor, P5RSequenceType.Field, false, 0, false, _lastStableState.IsThirdSemester, month: _lastStableState.Month, day: _lastStableState.Day);
                     _lastFieldContext = prevInfo.Activity == P5RActivityKind.VelvetRoom
                         ? LastFieldContext.VelvetRoom
                         : prevInfo.IsInPalace
@@ -849,12 +992,17 @@ public sealed class P5RStateReader : IDisposable
                 }
             }
 
+            var (protagonistName, protagonistFirst, protagonistLast) = ReadProtagonistName();
+            bool protagonistChanged = _hasEnteredGame &&
+                                      !string.IsNullOrEmpty(protagonistName) &&
+                                      !string.IsNullOrEmpty(_lastStableState.ProtagonistName) &&
+                                      !string.Equals(protagonistName, _lastStableState.ProtagonistName, StringComparison.Ordinal);
+
             bool fieldChanged = fieldMajor >= 0
                 ? (fieldMajor != _lastFieldMajor || fieldMinor != _lastFieldMinor)
                 : (_lastStableState.FieldMajor >= 0);
 
-            // Read player stats BEFORE calendar so an unannounced save-load jump in Level/Yen also forces a calendar refresh.
-            var (level, yen, statsJumped) = ReadPlayerDataCached(sequence, seqChanged, fieldChanged, nowUtc);
+            var (level, yen, statsJumped) = ReadPlayerDataCached(sequence, seqChanged || protagonistChanged, fieldChanged, nowUtc);
 
             bool eventTimeChanged = false;
             if (_p5rLib != null && inEvent && !seqChanged && _hasCalendarCache)
@@ -867,7 +1015,7 @@ public sealed class P5RStateReader : IDisposable
                 }
             }
 
-            bool needCalendarRefresh = !_hasCalendarCache || seqChanged || fieldChanged || statsJumped || eventTimeChanged ||
+            bool needCalendarRefresh = !_hasCalendarCache || seqChanged || fieldChanged || statsJumped || protagonistChanged || eventTimeChanged ||
                                        (nowUtc - _lastCalendarRefreshUtc) >= SlowRefreshInterval;
             var calendar = (needCalendarRefresh && sequence != P5RSequenceType.Battle)
                 ? ReadCalendarAndWeather()
@@ -886,17 +1034,19 @@ public sealed class P5RStateReader : IDisposable
 
             var (month, day, date, dayOfWeek, timeOfDay, weather, isThirdSemester) = calendar;
 
-            // During in-game Pause -> Load Data, P5R writes the new save's date/level/yen into RAM ~1-2s before
-            // warping FLD_GET_MAJOR/MINOR to the new room. Hold the previous state for that single fade frame
-            // rather than flashing a hybrid of the old Palace with the new save's date/level/yen.
             bool dateJumped = _hasEnteredGame && _lastStableState.Month > 0 && month > 0 &&
                               (month != _lastStableState.Month || day != _lastStableState.Day);
-            if (_p5rLib != null && sequence == P5RSequenceType.Field && !fieldChanged && !saveLoadEdge && statsJumped && dateJumped)
+            if (_p5rLib != null && sequence == P5RSequenceType.Field && !fieldChanged && !saveLoadEdge && (statsJumped || protagonistChanged) && dateJumped)
             {
-                _hasCalendarCache = false;
-                LogDebug($"Detected mid-save-load fade on field={fieldMajor}_{fieldMinor} (date {_lastStableState.Month}/{_lastStableState.Day} -> {month}/{day}); waiting for new field.");
-                return _lastStableState;
+                if (!_heldSaveFadeFrame)
+                {
+                    _heldSaveFadeFrame = true;
+                    _hasCalendarCache = false;
+                    LogDebug($"Detected mid-save-load fade on field={fieldMajor}_{fieldMinor} (date {_lastStableState.Month}/{_lastStableState.Day} -> {month}/{day}); waiting for new field.");
+                    return _lastStableState;
+                }
             }
+            _heldSaveFadeFrame = false;
 
             var isStoryBoss = ReadIsStoryBoss(sequence, seqChanged, !_lastDungeonSnapshot.HasValue);
 
@@ -955,7 +1105,10 @@ public sealed class P5RStateReader : IDisposable
                     IsSpoilerArea = effectiveThirdSem || (_lastDungeonSnapshot?.IsSpoilerArea ?? false),
                     LargeImageKey = "p5r_logo",
                     PlayerLevel = level,
-                    Yen = yen
+                    Yen = yen,
+                    ProtagonistName = protagonistName,
+                    ProtagonistFirstName = protagonistFirst,
+                    ProtagonistLastName = protagonistLast
                 };
             }
             else
@@ -967,7 +1120,8 @@ public sealed class P5RStateReader : IDisposable
                 {
                     currentState = BuildInheritedBattleState(
                         _lastStableState, sequence, month, day, date, dayOfWeek, timeOfDay, weather,
-                        isThirdSemester, isStoryBoss, level, yen, _lastDungeonSnapshot, _lastFieldContext, _activeBattleId, _hasPlayerStatsCache);
+                        isThirdSemester, isStoryBoss, level, yen, _lastDungeonSnapshot, _lastFieldContext, _activeBattleId, _hasPlayerStatsCache,
+                        protagonistName, protagonistFirst, protagonistLast);
                 }
                 else
                 {
@@ -1040,7 +1194,10 @@ public sealed class P5RStateReader : IDisposable
                         IsSpoilerArea = fieldInfo.IsSpoiler,
                         LargeImageKey = fieldInfo.LargeImageKey,
                         PlayerLevel = level,
-                        Yen = yen
+                        Yen = yen,
+                        ProtagonistName = protagonistName,
+                        ProtagonistFirstName = protagonistFirst,
+                        ProtagonistLastName = protagonistLast
                     };
                 }
             }
@@ -1089,6 +1246,7 @@ public sealed class P5RStateReader : IDisposable
     {
         _lastFieldMajor = short.MinValue;
         _lastFieldMinor = short.MinValue;
+        _lastFieldContext = LastFieldContext.None;
         _lastSafeRoomFlag = false;
         _lastMementosFloor = 0;
         _lastDungeonSnapshot = null;
@@ -1098,6 +1256,7 @@ public sealed class P5RStateReader : IDisposable
         _cachedYen = 0;
         _lastCalendarRefreshUtc = DateTime.MinValue;
         _lastLevelRefreshUtc = DateTime.MinValue;
+        _heldSaveFadeFrame = false;
     }
 
     private void ResetSessionCaches(P5RSequenceType sequence)
@@ -1127,12 +1286,18 @@ public sealed class P5RStateReader : IDisposable
         DungeonSnapshot? dungeonSnapshot = null,
         LastFieldContext lastContext = LastFieldContext.None,
         int battleId = 0,
-        bool hasPlayerStats = false)
+        bool hasPlayerStats = false,
+        string? protagonistName = null,
+        string? protagonistFirstName = null,
+        string? protagonistLastName = null)
     {
+        string resolvedProtagonist = !string.IsNullOrWhiteSpace(protagonistName) ? protagonistName : prior.ProtagonistName;
+        string resolvedFirst = !string.IsNullOrWhiteSpace(protagonistFirstName) ? protagonistFirstName : prior.ProtagonistFirstName;
+        string resolvedLast = !string.IsNullOrWhiteSpace(protagonistLastName) ? protagonistLastName : prior.ProtagonistLastName;
+
         if (dungeonSnapshot.HasValue)
         {
             var d = dungeonSnapshot.Value;
-            // Never display "Safe Room" as the combat floor if combat started immediately after stepping out.
             string battleFloor = d.IsSafeRoom ? string.Empty : d.FloorName;
             bool spoiler = d.IsSpoilerArea || isThirdSemester;
 
@@ -1165,7 +1330,10 @@ public sealed class P5RStateReader : IDisposable
                 IsSpoilerArea = spoiler,
                 LargeImageKey = "battle",
                 PlayerLevel = level > 0 ? level : prior.PlayerLevel,
-                Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen)
+                Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen),
+                ProtagonistName = resolvedProtagonist,
+                ProtagonistFirstName = resolvedFirst,
+                ProtagonistLastName = resolvedLast
             };
         }
 
@@ -1213,7 +1381,10 @@ public sealed class P5RStateReader : IDisposable
             IsSpoilerArea = fallbackSpoiler,
             LargeImageKey = "battle",
             PlayerLevel = level > 0 ? level : prior.PlayerLevel,
-            Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen)
+            Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen),
+            ProtagonistName = resolvedProtagonist,
+            ProtagonistFirstName = resolvedFirst,
+            ProtagonistLastName = resolvedLast
         };
     }
 

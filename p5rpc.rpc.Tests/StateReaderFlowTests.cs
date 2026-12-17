@@ -496,7 +496,7 @@ public class StateReaderFlowTests
         reader.ReadState();
         reader.ReadState();
         reader.ReadState();
-        Assert.Single(logs.Where(l => l.Contains("Raw state ->")));
+        Assert.Single(logs, l => l.Contains("Raw state ->"));
 
         harness.BattleTaskActive = true;
         var battle = reader.ReadState();
@@ -563,7 +563,7 @@ public class StateReaderFlowTests
         harness.SetSequence(P5RSequenceType.Event);
         Assert.Single(fired);
         Assert.Equal(P5RSequenceType.Event, fired[0]);
-        Assert.Single(logs.Where(l => l.Contains("SequenceChanged -> raw=7(Event)")));
+        Assert.Single(logs, l => l.Contains("SequenceChanged -> raw=7(Event)"));
 
         harness.SetSequence(P5RSequenceType.Movie);
         Assert.Equal(2, fired.Count);
@@ -704,11 +704,81 @@ public class StateReaderFlowTests
         Assert.True(battleTaskChecks > checksAfterEnteringPalace);
     }
 
+    [Fact]
+    public void SwitchingSavesMidGame_UpdatesProtagonistNameAndClearsStaleEventContext()
+    {
+        var harness = new FakeP5RHarness
+        {
+            Month = 6,
+            Day = 22,
+            Time = (int)P5RTimeOfDay.AfterSchool,
+            Weather = (int)P5RWeather.Cloudy,
+            Level = 50,
+            FieldMajor = 154,
+            FieldMinor = 2,
+            ProtagonistName = "Ren Amamiya",
+            ProtagonistFirstName = "Ren",
+            ProtagonistLastName = "Amamiya"
+        };
+        harness.SetSequence(P5RSequenceType.Field);
+
+        using var reader = harness.CreateReader();
+        var config = new Config { ShowProtagonistName = true, HideSpoilers = false };
+
+        var saveA = reader.ReadState();
+        Assert.Equal("Ren Amamiya", saveA.ProtagonistName);
+        Assert.Equal("06/22 (Wed) - After School | Ren Amamiya | Lv. 50", Mod.BuildPresence(saveA, config, SessionStart, null).State);
+
+        harness.SetSequence(P5RSequenceType.Load);
+        reader.ReadState();
+
+        harness.Month = 4;
+        harness.Day = 18;
+        harness.Level = 12;
+        harness.FieldMajor = -1;
+        harness.FieldMinor = -1;
+        harness.ProtagonistName = "Akira Kurusu";
+        harness.ProtagonistFirstName = "Akira";
+        harness.ProtagonistLastName = "Kurusu";
+        harness.SetSequence(P5RSequenceType.Event);
+
+        var saveBEvent = reader.ReadState();
+        Assert.Equal("Akira Kurusu", saveBEvent.ProtagonistName);
+        Assert.Equal("In a Story Scene", saveBEvent.LocationName);
+        Assert.False(saveBEvent.IsMetaverseContext);
+
+        harness.FieldMajor = 3;
+        harness.FieldMinor = 2;
+        harness.SaveDataLoading = 1;
+        harness.SetSequence(P5RSequenceType.Field);
+
+        var saveBField = reader.ReadState();
+        Assert.Equal("Akira Kurusu", saveBField.ProtagonistName);
+        Assert.Equal("04/18 (Mon) - After School | Cloudy | Akira Kurusu | Lv. 12", Mod.BuildPresence(saveBField, config, SessionStart, null).State);
+
+        harness.ProtagonistName = "Joker Test";
+        harness.ProtagonistFirstName = "Joker";
+        harness.ProtagonistLastName = "Test";
+        harness.Month = 9;
+        harness.Day = 5;
+        harness.Level = 65;
+
+        var fadeHold = reader.ReadState();
+        Assert.Equal("Akira Kurusu", fadeHold.ProtagonistName);
+
+        var sameRoomSwitch = reader.ReadState();
+        Assert.Equal("Joker Test", sameRoomSwitch.ProtagonistName);
+        Assert.Equal(65, sameRoomSwitch.PlayerLevel);
+    }
+
     private sealed class FakeP5RHarness : IP5RLib, ISequencer
     {
         public bool Ready { get; set; } = true;
         public bool BattleTaskActive { get; set; }
         public Action? OnBattleTaskCheck { get; set; }
+        public string ProtagonistName { get; set; } = string.Empty;
+        public string ProtagonistFirstName { get; set; } = string.Empty;
+        public string ProtagonistLastName { get; set; } = string.Empty;
         public short FieldMajor { get; set; }
         public short FieldMinor { get; set; }
         public short PrevMajor { get; set; } = -1;
@@ -747,7 +817,7 @@ public class StateReaderFlowTests
         }
 
         public P5RStateReader CreateReader(bool readWeather = true, bool readLevel = true, bool readYen = false, List<string>? debugLogSink = null, Func<DateTime>? utcNow = null) =>
-            new(this, null, null, debugLogSink != null ? CapturingLoggerProxy.Create(debugLogSink) : NoOpProxy.CreateLogger(), () => debugLogSink != null, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => { OnBattleTaskCheck?.Invoke(); return BattleTaskActive; }, utcNowOverride: utcNow);
+            new(this, null, null, debugLogSink != null ? CapturingLoggerProxy.Create(debugLogSink) : NoOpProxy.CreateLogger(), () => debugLogSink != null, () => readWeather, () => readLevel, () => readYen, baseAddressOverride: (nint)0x10000000, isBattleTaskActiveOverride: () => { OnBattleTaskCheck?.Invoke(); return BattleTaskActive; }, utcNowOverride: utcNow, protagonistNameOverride: () => (ProtagonistName, ProtagonistFirstName, ProtagonistLastName));
     }
 
     public class FlowCallerProxy : DispatchProxy

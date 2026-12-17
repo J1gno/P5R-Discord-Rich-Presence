@@ -105,20 +105,27 @@ public class Config : Configurable<Config>
 
     [Category(CatVisibility)]
     [Display(Order = 15)]
+    [DisplayName("Show Protagonist Name")]
+    [Description("Shows your protagonist's in-game name (e.g., Ren Amamiya) on your Discord status. Updates automatically when switching saves.")]
+    [DefaultValue(false)]
+    public bool ShowProtagonistName { get; set; } = false;
+
+    [Category(CatVisibility)]
+    [Display(Order = 16)]
     [DisplayName("Show Joker's Level")]
     [Description("Shows or hides Joker's current level (e.g., Lv. 81) on your Discord status. Turn off for a shorter bottom line.")]
     [DefaultValue(true)]
     public bool ShowPlayerLevel { get; set; } = true;
 
     [Category(CatVisibility)]
-    [Display(Order = 16)]
+    [Display(Order = 17)]
     [DisplayName("Show Current Yen")]
     [Description("Shows your current Yen balance (e.g., ¥8,466) on the bottom line.")]
     [DefaultValue(false)]
     public bool ShowYen { get; set; } = false;
 
     [Category(CatVisibility)]
-    [Display(Order = 17)]
+    [Display(Order = 18)]
     [DisplayName("Show Persona 5 Royal Logo")]
     [Description("Shows the Persona 5 Royal artwork on your Discord activity card.")]
     [DefaultValue(true)]
@@ -134,14 +141,14 @@ public class Config : Configurable<Config>
     [Category(CatAdvanced)]
     [Display(Order = 21)]
     [DisplayName("Custom Top Line (Custom Style Only)")]
-    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Level}, {Yen}, {Activity}.")]
+    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Protagonist}, {FirstName}, {LastName}, {Level}, {Yen}, {Activity}.")]
     [DefaultValue("{Location}")]
     public string CustomDetailsFormat { get; set; } = "{Location}";
 
     [Category(CatAdvanced)]
     [Display(Order = 22)]
     [DisplayName("Custom Bottom Line (Custom Style Only)")]
-    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Level}, {Yen}, {Activity}.")]
+    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Palace}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {Weather}, {Protagonist}, {FirstName}, {LastName}, {Level}, {Yen}, {Activity}.")]
     [DefaultValue("{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}")]
     public string CustomStateFormat { get; set; } = "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}";
 

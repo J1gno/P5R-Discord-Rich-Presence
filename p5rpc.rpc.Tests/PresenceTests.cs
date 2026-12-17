@@ -484,6 +484,68 @@ public class PresenceTests
     }
 
     [Fact]
+    public void DecodeP5RName_SupportsAsciiAtlusJpAndEfigsAccents()
+    {
+        Assert.Equal("Ren Amamiya", P5RStateReader.DecodeP5RName("Ren Amamiya\0\0"u8));
+
+        byte[] jpEncoded = [0x80, 0xB2, 0x80, 0xC5, 0x80, 0xCE, 0x20, 0x80, 0xA1, 0x00];
+        Assert.Equal("Ren A", P5RStateReader.DecodeP5RName(jpEncoded));
+
+        byte[] efigs = [(byte)'R', (byte)'e', (byte)'n', (byte)' ', (byte)'J', (byte)'o', (byte)'s', 0x84, 0x9E, 0x00];
+        Assert.Equal("Ren José", P5RStateReader.DecodeP5RName(efigs));
+
+        Assert.Equal(string.Empty, P5RStateReader.DecodeP5RName([0x00, 0x00, 0x00]));
+    }
+
+    [Fact]
+    public void BuildPresence_ShowProtagonistNameToggle_FormatsCleanlyAcrossModes()
+    {
+        var state = new P5RGameState
+        {
+            IsReady = true,
+            Sequence = P5RSequenceType.Field,
+            Activity = P5RActivityKind.Overworld,
+            Date = new DateOnly(2016, 6, 23),
+            TimeOfDay = P5RTimeOfDay.AfterSchool,
+            Weather = P5RWeather.Rain,
+            LocationName = "Café Leblanc",
+            PlayerLevel = 81,
+            ProtagonistName = "Ren Amamiya",
+            ProtagonistFirstName = "Ren",
+            ProtagonistLastName = "Amamiya"
+        };
+
+        var offPresence = Mod.BuildPresence(state, new Config { ShowProtagonistName = false }, SessionStart, null);
+        Assert.Equal("06/23 (Thu) - After School | Rain | Lv. 81", offPresence.State);
+
+        var onPresence = Mod.BuildPresence(state, new Config { ShowProtagonistName = true }, SessionStart, null);
+        Assert.Equal("06/23 (Thu) - After School | Rain | Ren Amamiya | Lv. 81", onPresence.State);
+
+        var battleState = state with
+        {
+            Sequence = P5RSequenceType.Battle,
+            Activity = P5RActivityKind.Battle,
+            IsInBattle = true,
+            IsInPalace = true,
+            PalaceName = "Kaneshiro's Bank",
+            LocationName = "Kaneshiro's Bank",
+            FloorName = "Front Hall"
+        };
+        var battlePresence = Mod.BuildPresence(battleState, new Config { ShowProtagonistName = true }, SessionStart, BattleStart);
+        Assert.Equal("Ren Amamiya | Lv. 81 | Front Hall", battlePresence.State);
+
+        var customPresence = Mod.BuildPresence(state, new Config
+        {
+            DisplayStyle = PresenceDisplayStyle.Custom,
+            ShowProtagonistName = true,
+            CustomDetailsFormat = "{FirstName} at {Location}",
+            CustomStateFormat = "{Protagonist} | Lv. {Level}"
+        }, SessionStart, null);
+        Assert.Equal("Ren at Café Leblanc", customPresence.Details);
+        Assert.Equal("Ren Amamiya | Lv. 81", customPresence.State);
+    }
+
+    [Fact]
     public void BuildPresence_OverworldSpoilerAndZeroYen_HandledProperly()
     {
         var odaiba = P5RStateReader.ResolveFieldInfo(12, 28, P5RSequenceType.Field, false, 0, false, false);

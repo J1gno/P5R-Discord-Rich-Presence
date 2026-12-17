@@ -256,7 +256,21 @@ public sealed class Mod : ModBase
             };
 
             client.OnReady += (_, args) =>
+            {
                 _logger.WriteLine($"[{_modConfig.ModId}] Connected to Discord as {args.User.Username}.");
+                lock (_syncLock)
+                {
+                    if (_isDisposed || _isSuspended || !_configuration.EnableRpc || !ReferenceEquals(_discordClient, client))
+                        return;
+
+                    _lastPresenceFingerprint = string.Empty;
+                    _rateLimiter.Reset();
+                    if (_lastRenderedState != null)
+                        ApplyPresenceLocked(_lastRenderedState, forceImmediate: true);
+                    else
+                        _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
+                }
+            };
             client.OnConnectionFailed += (_, args) =>
                 LogDebug($"Discord IPC pipe {args.FailedPipe} unavailable; will keep retrying.");
             client.OnError += (_, args) =>
@@ -335,6 +349,11 @@ public sealed class Mod : ModBase
         {
             return;
         }
+
+        bool protagonistChanged = _lastRenderedState != null &&
+            !string.Equals(gameState.ProtagonistName, _lastRenderedState.ProtagonistName, StringComparison.Ordinal);
+        if (protagonistChanged)
+            forceImmediate = true;
 
         var presence = BuildPresence(gameState, _configuration, _sessionStartUtc, _battleStartUtc);
         var fingerprint = ComputeFingerprint(presence);
@@ -416,6 +435,15 @@ public sealed class Mod : ModBase
         string yenText = !minimal && config.ShowYen && showYenValue
             ? $"¥{state.Yen:N0}"
             : string.Empty;
+        string protagonistText = !minimal && config.ShowProtagonistName && !string.IsNullOrWhiteSpace(state.ProtagonistName)
+            ? state.ProtagonistName
+            : string.Empty;
+        string firstNameText = !minimal && config.ShowProtagonistName && !string.IsNullOrWhiteSpace(state.ProtagonistFirstName)
+            ? state.ProtagonistFirstName
+            : string.Empty;
+        string lastNameText = !minimal && config.ShowProtagonistName && !string.IsNullOrWhiteSpace(state.ProtagonistLastName)
+            ? state.ProtagonistLastName
+            : string.Empty;
         string activityText = ResolveActivityText(state, maskSpoilers, showBattle);
 
         var tokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -429,6 +457,9 @@ public sealed class Mod : ModBase
             ["Floor"] = floorText,
             ["Level"] = levelText,
             ["Yen"] = yenText,
+            ["Protagonist"] = protagonistText,
+            ["FirstName"] = firstNameText,
+            ["LastName"] = lastNameText,
             ["Activity"] = activityText
         };
 
@@ -496,15 +527,14 @@ public sealed class Mod : ModBase
             return (config.CustomDetailsFormat, config.CustomStateFormat);
         }
 
-        // Preset modes (Standard, Detailed, Minimal): every toggle in Category 1 & 2 works automatically.
         if (showBattle)
         {
             string details = maskSpoilers ? HiddenBattleText : "In Battle - {Location}";
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | Lv. {Level} | {Floor} | {Yen}",
-                _ => "Lv. {Level} | {Floor} | {Yen}"
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Floor} | {Yen}",
+                _ => "{Protagonist} | Lv. {Level} | {Floor} | {Yen}"
             };
             return (details, bottom);
         }
@@ -514,10 +544,10 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | {Protagonist} | Lv. {Level} | {Yen}",
                 _ => state.IsMetaverseContext
-                    ? "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
-                    : "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}"
+                    ? "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Yen}"
+                    : "{Date} - {TimeOfDay} | {Weather} | {Protagonist} | Lv. {Level} | {Yen}"
             };
             return ("{Location}", bottom);
         }
@@ -528,8 +558,8 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
-                _ => "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | {Protagonist} | Lv. {Level} | {Yen}",
+                _ => "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Yen}"
             };
             return (details, bottom);
         }
@@ -539,15 +569,15 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}",
-                _ => "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Weather} | {Protagonist} | Lv. {Level} | {Yen}",
+                _ => "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Yen}"
             };
             return ("{Location}", bottom);
         }
 
         string overworldBottom = config.DisplayStyle == PresenceDisplayStyle.Minimal
             ? "{Date} - {TimeOfDay}"
-            : "{Date} - {TimeOfDay} | {Weather} | Lv. {Level} | {Yen}";
+            : "{Date} - {TimeOfDay} | {Weather} | {Protagonist} | Lv. {Level} | {Yen}";
 
         return ("{Location}", overworldBottom);
     }
@@ -756,6 +786,7 @@ public sealed class Mod : ModBase
         lock (_syncLock)
         {
             _isSuspended = true;
+            Interlocked.Exchange(ref _awaitingFieldLoadRetries, 0);
             _pollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
             if (_discordClient != null && !_discordClient.IsDisposed)
                 _discordClient.ClearPresence();
@@ -773,6 +804,8 @@ public sealed class Mod : ModBase
             _lastPresenceFingerprint = string.Empty;
             _lastRenderedState = null;
             _lastRenderedConfig = null;
+            _rateLimiter.Reset();
+            Interlocked.Exchange(ref _immediatePollRequested, 1);
             if (_configuration.EnableRpc)
                 _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
         }
