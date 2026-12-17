@@ -495,6 +495,31 @@ public class PresenceTests
         Assert.Equal("Ren José", P5RStateReader.DecodeP5RName(efigs));
 
         Assert.Equal(string.Empty, P5RStateReader.DecodeP5RName([0x00, 0x00, 0x00]));
+        Assert.Equal(string.Empty, P5RStateReader.DecodeP5RName([0x82, 0x71, 0x82, 0x4F, 0x00]));
+        Assert.Equal(string.Empty, P5RStateReader.DecodeP5RName([0x01, 0xFF, (byte)'A', 0x00]));
+    }
+
+    [Fact]
+    public void ParseProtagonistNameBlock_HidesUnsetOrPlaceholderNamesUntilEntered()
+    {
+        byte[] empty = new byte[80];
+        Assert.Equal((string.Empty, string.Empty, string.Empty), P5RStateReader.ParseProtagonistNameBlock(empty));
+
+        byte[] placeholders = new byte[80];
+        "BBB"u8.CopyTo(placeholders);
+        "CCC"u8.CopyTo(placeholders.AsSpan(20));
+        "AAA"u8.CopyTo(placeholders.AsSpan(40));
+        Assert.Equal((string.Empty, string.Empty, string.Empty), P5RStateReader.ParseProtagonistNameBlock(placeholders));
+
+        byte[] partial = new byte[80];
+        "Ren"u8.CopyTo(partial.AsSpan(20));
+        Assert.Equal((string.Empty, string.Empty, string.Empty), P5RStateReader.ParseProtagonistNameBlock(partial));
+
+        byte[] valid = new byte[80];
+        "Amamiya"u8.CopyTo(valid);
+        "Ren"u8.CopyTo(valid.AsSpan(20));
+        "Ren Amamiya"u8.CopyTo(valid.AsSpan(40));
+        Assert.Equal(("Ren Amamiya", "Ren", "Amamiya"), P5RStateReader.ParseProtagonistNameBlock(valid));
     }
 
     [Fact]

@@ -549,10 +549,12 @@ public sealed class P5RStateReader : IDisposable
         if (_protagonistNameOverride != null)
         {
             var ov = _protagonistNameOverride();
+            string first = ov.FirstName?.Trim() ?? string.Empty;
+            string last = ov.LastName?.Trim() ?? string.Empty;
             string full = string.IsNullOrWhiteSpace(ov.FullName)
-                ? $"{ov.FirstName?.Trim()} {ov.LastName?.Trim()}".Trim()
+                ? $"{first} {last}".Trim()
                 : ov.FullName.Trim();
-            return (full, ov.FirstName?.Trim() ?? string.Empty, ov.LastName?.Trim() ?? string.Empty);
+            return ValidateProtagonistName(full, first, last);
         }
 
         nint fullAddr = _protagonistFullNameAddr;
@@ -560,15 +562,35 @@ public sealed class P5RStateReader : IDisposable
             return (string.Empty, string.Empty, string.Empty);
 
         var span = MemoryMarshal.CreateReadOnlySpan(ref buf.Bytes[0], 80);
-        string lastName = DecodeP5RName(span[..Signatures.ProtagonistLastNameLength]);
-        string firstName = DecodeP5RName(span.Slice(Signatures.ProtagonistLastNameLength, Signatures.ProtagonistFirstNameLength));
-        string fullName = DecodeP5RName(span.Slice(Signatures.ProtagonistLastNameLength + Signatures.ProtagonistFirstNameLength, Signatures.ProtagonistFullNameLength));
+        return ParseProtagonistNameBlock(span);
+    }
 
-        if (string.IsNullOrWhiteSpace(fullName))
+    internal static (string FullName, string FirstName, string LastName) ParseProtagonistNameBlock(ReadOnlySpan<byte> block80)
+    {
+        if (block80.Length < 80)
+            return (string.Empty, string.Empty, string.Empty);
+
+        string lastName = DecodeP5RName(block80[..Signatures.ProtagonistLastNameLength]);
+        string firstName = DecodeP5RName(block80.Slice(Signatures.ProtagonistLastNameLength, Signatures.ProtagonistFirstNameLength));
+        string fullName = DecodeP5RName(block80.Slice(Signatures.ProtagonistLastNameLength + Signatures.ProtagonistFirstNameLength, Signatures.ProtagonistFullNameLength));
+
+        if (string.IsNullOrWhiteSpace(fullName) && !string.IsNullOrEmpty(firstName) && !string.IsNullOrEmpty(lastName))
             fullName = $"{firstName} {lastName}".Trim();
 
-        if (fullName.Length < 2 && string.IsNullOrEmpty(firstName) && string.IsNullOrEmpty(lastName))
+        return ValidateProtagonistName(fullName, firstName, lastName);
+    }
+
+    private static (string FullName, string FirstName, string LastName) ValidateProtagonistName(string fullName, string firstName, string lastName)
+    {
+        if (string.IsNullOrEmpty(firstName) || string.IsNullOrEmpty(lastName) || fullName.Length < 2)
             return (string.Empty, string.Empty, string.Empty);
+
+        if (string.Equals(fullName, "AAA", StringComparison.Ordinal) ||
+            string.Equals(lastName, "BBB", StringComparison.Ordinal) ||
+            string.Equals(firstName, "CCC", StringComparison.Ordinal))
+        {
+            return (string.Empty, string.Empty, string.Empty);
+        }
 
         return (fullName, firstName, lastName);
     }
@@ -623,7 +645,10 @@ public sealed class P5RStateReader : IDisposable
             {
                 sb.Append(rune);
                 i += consumed - 1;
+                continue;
             }
+
+            return string.Empty;
         }
 
         return sb.ToString().Trim();
@@ -992,7 +1017,9 @@ public sealed class P5RStateReader : IDisposable
                 }
             }
 
-            var (protagonistName, protagonistFirst, protagonistLast) = ReadProtagonistName();
+            var (protagonistName, protagonistFirst, protagonistLast) = fieldMajor is 50 or 150 or 250
+                ? (string.Empty, string.Empty, string.Empty)
+                : ReadProtagonistName();
             bool protagonistChanged = _hasEnteredGame &&
                                       !string.IsNullOrEmpty(protagonistName) &&
                                       !string.IsNullOrEmpty(_lastStableState.ProtagonistName) &&
